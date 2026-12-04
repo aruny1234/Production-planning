@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Production Planning – Day-wise | AMTC Foundry</title>
-<!-- Production Planning – day-wise · Release 1.11 (04-Dec-2026: WIP upload defaults to “Update the stage” – castings no longer in the Synchro file leave WIP; warning before “Add only”) · Release 1.10 (04-Dec-2026: “WIP counts as” per stage in Masters › Departments; Synchro 1120 Inspection after Rough M/cing counted as Finish Fettling WIP) · Release 1.9 (04-Dec-2026: faster opening) · Prepared by Arun Kumar – Operations. Single-file app: vanilla JS, SheetJS (Excel import), Chart.js, Firebase (Auth + Firestore). -->
+<!-- Production Planning – day-wise · Release 1.13 (04-Dec-2026: Subcontract module – Rough M/cing and Finish Fettling planned vendor-wise in one department; vendor capacity; vendor selection when publishing; stage per vendor on upload) · Release 1.12 (04-Dec-2026: vendor / subcontractor lists only into a vendor stage chosen by the user; only postcast-format UIDs loaded) · Release 1.11 (04-Dec-2026: WIP upload defaults to “Update the stage” – castings no longer in the Synchro file leave WIP; warning before “Add only”) · Release 1.10 (04-Dec-2026: “WIP counts as” per stage in Masters › Departments; Synchro 1120 Inspection after Rough M/cing counted as Finish Fettling WIP) · Release 1.9 (04-Dec-2026: faster opening) · Prepared by Arun Kumar – Operations. Single-file app: vanilla JS, SheetJS (Excel import), Chart.js, Firebase (Auth + Firestore). -->
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans:wght@400;500;600&family=IBM+Plex+Sans+Condensed:wght@400;500;600&display=swap" rel="stylesheet" media="print" onload="this.media='all'">
 <style>
@@ -1157,6 +1157,7 @@ chartDefaults();
 async function migrateMerge(){
   await addPadCutting();
   await autoMergeInspection();
+  await subconModule();
   const c=S.cfg; if(c.mergeV>=1) return;
   const map=MERGE_MAP; const has=id=>c.processes.some(p=>p.id===id);
   await saveConfig(x=>{
@@ -1212,6 +1213,18 @@ async function unmergeStage(pid){
     const d=(x.departments||[]).find(d=>d.processes.includes(to)); if(d && !d.processes.includes(pid)) d.processes.push(pid);
     (x.users||[]).forEach(u=>{ if((u.processes||[]).includes(to) && !u.processes.includes(pid)) u.processes.push(pid); }); },
     pid+' planned as its own stage again (was counted in '+to+')');
+}
+/* Release 1.13: one department “Subcontract (vendors)” holds the vendor stages (1110 Rough M/cing, 1145 Finish Fettling);
+   the separate Rough Machining and Finish Fettling departments are merged into it and planning becomes vendor-wise. Once; reversible in Masters. */
+async function subconModule(){
+  const c=S.cfg; if(c.subconV>=1) return;
+  const vps=vendorPids().filter(id=>{ const p=procById(id); return p && p.active && !p.mergedInto; }); if(!vps.length) return;
+  await saveConfig(x=>{ x.subconV=1; x.settings.vendorPlanning=true; if(x.settings.vendorCapMT==null) x.settings.vendorCapMT=1;
+    const ds=x.departments||[]; const at=ds.findIndex(d=>d.processes.some(id=>vps.includes(id)));
+    const rest=ds.filter(d=>!d.processes.every(id=>vps.includes(id))).map(d=>({...d, processes:d.processes.filter(id=>!vps.includes(id))}));
+    const pos=at<0?rest.length:ds.slice(0,at).filter(d=>!d.processes.every(id=>vps.includes(id))).length;
+    rest.splice(pos,0,{id:'DSUB', name:'Subcontract (vendors)', processes:[...vps]}); x.departments=rest; },
+    'Subcontract module: '+vps.join(', ')+' planned vendor-wise in one department “Subcontract (vendors)” – Rough Machining and Finish Fettling departments merged');
 }
 /* Release 1.10: Synchro 1120 “Inspection after Rough M/cing” = rough machining done, waiting for finish fettling → Finish Fettling WIP (1145).
    Done once; the administrator can change it in Masters › Departments › WIP counts as. */
@@ -1423,26 +1436,46 @@ function parseUploadSheet(){
   $('#uprocw').style.display=hasAreas?'none':'';
   try{
     const hv=hasAreas?-1:aoa.findIndex((r,i)=>i<30 && r && r.some(c=>/^\s*uid/i.test(String(c||''))) && r.some(c=>/sub ?-?contractor|vendor|party/i.test(String(c||''))));
-    if(hv>=0){ const pid=$('#uproc').value; const p=parseVendorList(aoa, hv, pid); p.sheet=sn; p.file=S.ui.upFile; p.hasAreas=false; return showUploadPreview(p); }
+    const sel=$('#uproc');
+    if(hv>=0){   // subcontractor / vendor list: only into a vendor stage (Rough M/cing, Finish Fettling), chosen by the user – never a default
+      const vps=vendorPids().filter(id=>canFullUpload() || myUploadPids().includes(id));
+      if(sel.dataset.vendor!=='1'){ sel.dataset.vendor='1'; sel.innerHTML=`<option value="">– choose the stage at the vendor –</option>`+vps.map(id=>`<option value="${id}">${esc(id+' '+procName(id))}</option>`).join(''); }
+      $('#uprocw').style.display='';
+      if(!vps.length){ $('#uprev').innerHTML=`<div class="banner bad">This file is a subcontractor (vendor) list. It can be loaded only into a vendor stage (${vendorPids().map(id=>esc(id+' '+procName(id))).join(', ')}), which is not one of your processes.</div>`; return; }
+      if(!sel.value){ $('#uprev').innerHTML=`<div class="banner warn"><b>Subcontractor (vendor) list.</b> Synchro does not say which stage these castings are at the vendor for. Each vendor's castings go to the vendor stage ticked for that vendor in Masters › Vendors; choose in <b>Process of this sheet</b> above the stage for vendors with none or both ticked: ${vps.map(id=>esc(id+' '+procName(id))).join(' or ')}.</div>`; return; }
+      const p=parseVendorList(aoa, hv, sel.value); p.sheet=sn; p.file=S.ui.upFile; p.hasAreas=false; return showUploadPreview(p); }
+    if(sel.dataset.vendor==='1'){ sel.dataset.vendor=''; const mine=myUploadPids().filter(id=>procById(id)); sel.innerHTML=mine.map(id=>`<option value="${id}">${esc(id+' '+procName(id))}</option>`).join(''); }
     const p=E.parseSynchroRows(aoa, hasAreas?{}:{defaultArea:areaFor($('#uproc').value)}); p.sheet=sn; p.file=S.ui.upFile; p.hasAreas=hasAreas;
     showUploadPreview(p);
   }catch(err){ $('#uprev').innerHTML=`<div class="banner bad">${esc(err.message)}</div>`; }
 }
 /* vendor-wise items list (castings handed over to vendors with a challan) → WIP of one process, at vendor */
-function parseVendorList(aoa, hr, pid){
+function parseVendorList(aoa, hr, pid){   // pid = stage for vendors not marked for exactly one vendor stage
   const H=aoa[hr].map(h=>String(h||'').replace(/\s+/g,' ').trim().toLowerCase()); const fi=(...r)=>{ for(const re of r){ const i=H.findIndex(h=>re.test(h)); if(i>=0) return i; } return -1; };
   const c={uid:fi(/^uid/), part:fi(/part/), desc:fi(/desc|product/), ch:fi(/challan/), qty:fi(/^qty|quantity/), job:fi(/job/), po:fi(/order/), met:fi(/m[ae]tall/), ven:fi(/sub ?-?contractor|vendor|party/), die:fi(/pattern|die|tool/), wt:fi(/black|weight|wt/), cust:fi(/customer/)};
   const g=(r,k)=>c[k]>=0?r[c[k]]:null; const tx=v=>String(v??'').trim();
-  const area=pid+'-'+procName(pid)+' (Subcontract vendor)'; const rows=[]; const warnings=[];
+  const area=pid+'-'+procName(pid)+' (Subcontract vendor)'; const rows=[]; const warnings=[]; const fmtOut=[];
+  const okUid=postcastUidTest();
   for(let i=hr+1;i<aoa.length;i++){ const r=aoa[i]||[]; const uid=tx(g(r,'uid')); if(!uid) continue;
+    if(!S.ui.vlAllUids && !okUid(uid)){ fmtOut.push(uid); continue; }      // not a casting of this plant (e.g. A248E1/1, J25/453/23)
     const chTxt=tx(g(r,'ch')); const m=chTxt.match(/^(.*?)\s*-\s*(\d{1,2}[\/.-]\d{1,2}[\/.-]\d{2,4})\s*$/); const chNo=m?m[1].trim():chTxt;
     let chDate=null; if(m){ const [d,mo,y]=m[2].split(/[\/.-]/).map(Number); const yy=y<100?2000+y:y; chDate=yy+'-'+String(mo).padStart(2,'0')+'-'+String(d).padStart(2,'0'); }
     else if(typeof g(r,'ch')==='number') chDate=E.parseDateAny(g(r,'ch'));
     const qty=Math.max(1,Math.round(+g(r,'qty')||1)), wt=+g(r,'wt')||0;
     rows.push({area, src:i+1, origin:'vendor', vendor:tx(g(r,'ven')), challan:chNo, challanDate:chDate, cust:tx(g(r,'cust')), po:tx(g(r,'po')), job:tx(g(r,'job')), part:tx(g(r,'part')),
-      die:tx(g(r,'die')), desc:tx(g(r,'desc')), met:tx(g(r,'met')).replace(/^'+/,''), uid, qty, wt, unitWt:qty?wt/qty:wt, start:chDate, agreed:null, jobEnd:null, occ:1}); }
+      die:tx(g(r,'die')), desc:tx(g(r,'desc')), met:tx(g(r,'met')).replace(/^'+/,''), uid, qty, wt, unitWt:qty?wt/qty:wt, start:chDate, agreed:null, jobEnd:null, occ:1});
+    const st=vendorStageOf(rows[rows.length-1].vendor, pid); if(st!==pid) rows[rows.length-1].area=st+'-'+procName(st)+' (Subcontract vendor)'; }
   if(c.wt<0) warnings.push('No weight column found – tonnage will be 0.');
-  return {rows, areas:{[area]:rows.length}, warnings, vendorFile:true, vendorPid:pid};
+  const areas={}; rows.forEach(r=>areas[r.area]=(areas[r.area]||0)+1);
+  return {rows, areas, warnings, vendorFile:true, vendorPid:pid, vendorPids:[...new Set(rows.map(r=>E.areaCode(r.area)))], fmtOut};
+}
+/* UID format of postcast castings of this plant: 26BVF/2, 2684Z/4, 205TF/1 (2-digit year + 3 letters/digits + /no.),
+   plus every UID shape that occurs at least 5 times in the Synchro WIP of the plant (e.g. UQ/26/1794) */
+const uidShape=u=>String(u||'').trim().toUpperCase().replace(/[A-Z]/g,'A').replace(/[0-9]/g,'9');
+function postcastUidTest(){
+  const n={}; (S.wip||[]).forEach(w=>{ if(w.origin==='vendor') return; const k=uidShape(w.uid); n[k]=(n[k]||0)+1; });
+  const shapes=new Set(Object.keys(n).filter(k=>n[k]>=5));
+  return u=>{ const t=String(u||'').trim().toUpperCase(); return /^\d{2}[0-9A-Z]{3}\/\d{1,3}[A-Z]?$/.test(t) || shapes.has(uidShape(t)); };
 }
 function toWipRow(r, seenMap, snapDate){
   const pid=E.areaCode(r.area); const key=E.keyOf(pid,r.uid,r.occ);
@@ -1471,15 +1504,21 @@ async function showUploadPreview(p){
   if(!(full && p.hasAreas && routingOn())){
     let rows=(full && p.hasAreas)? p.rows : p.rows.filter(x=>mine.includes(E.areaCode(x.area)));   // full Master WIP: new stages too
     let vInfo='';
-    if(p.vendorFile){ const vp=p.vendorPid; const known=vendorsFor(vp); const ok=new Set(known.map(v=>vKey(v.name)));
+    if(p.vendorFile){ const vp=p.vendorPid; const known=[...new Map((p.vendorPids||[vp]).flatMap(vendorsFor).map(v=>[v.id,v])).values()]; const ok=new Set(known.map(v=>vKey(v.name)));
       const names=[...new Set(rows.map(x=>x.vendor).filter(Boolean))]; const out=rows.filter(x=>known.length && !ok.has(vKey(x.vendor)));
-      const only=S.ui.vlOnly!==false && known.length>0;
+      const only=vendorPlanningOn()? S.ui.vlOnly===true && known.length>0 : (S.ui.vlOnly!==false && known.length>0);   // Subcontract module: every vendor is taken by default
+      const off=new Set((S.cfg.vendors||[]).filter(v=>v.active===false).map(v=>vKey(v.name))); const nOff=rows.filter(x=>off.has(vKey(x.vendor))).length;
+      if(nOff) rows=rows.filter(x=>!off.has(vKey(x.vendor)));          // vendors set inactive (labs, customers …) are never loaded
       if(only) rows=rows.filter(x=>ok.has(vKey(x.vendor)));
-      vInfo=`<div class="banner info"><b>Vendor-wise items list</b> for ${esc(vp+' '+procName(vp))}: ${fmt(p.rows.length)} rows · ${names.length} vendor(s). Castings are loaded as <b>at vendor (Subcontract)</b> with vendor, challan no. and challan date; the challan date is the start date.
+      const split=(p.vendorPids||[vp]).map(id=>`${esc(id+' '+procName(id))}: ${fmt(rows.filter(x=>E.areaCode(x.area)===id).length)}`).join(' · ');
+      vInfo=`<div class="banner info"><b>Vendor-wise items list</b> – ${fmt(p.rows.length)} rows · ${names.length} vendor(s) · by stage: ${split} <span class="small">(stage = the vendor stage ticked for the vendor in Masters › Vendors; vendors with none or both ticked go to ${esc(vp)})</span>. Castings are loaded as <b>at vendor (Subcontract)</b> with vendor, challan no. and challan date; the challan date is the start date.${nOff?` <b>${fmt(nOff)}</b> row(s) of vendors set <b>inactive</b> in Masters › Vendors are left out.`:''}
         ${known.length?`<label style="display:block;margin-top:6px"><input type="checkbox" id="vlonly" ${only?'checked':''}> Only vendors marked for ${esc(vp)} in Masters › Vendors (${known.length}) – ${fmt(out.length)} row(s) of other vendors ${only?'are left out':'are included'}</label>`:`<div style="margin-top:6px">No vendor is marked for ${esc(vp)} yet – all rows are taken. ${isRole('Admin')?'Vendors missing from the list are added to Masters › Vendors automatically.':''}</div>`}</div>`; }
     const other=p.rows.length-rows.length;
     let pids=[...new Set(rows.map(x=>E.areaCode(x.area)))];
     if(full && p.hasAreas) pids=[...new Set([...pids, ...((S.wipMeta&&S.wipMeta.pids)||[])])];   // full Master WIP: stages missing in the file are emptied
+    if(p.vendorFile && (p.fmtOut||[]).length) vInfo+=`<div class="banner info"><b>${fmt(p.fmtOut.length)} row(s) left out</b> – UID is not in the postcast format of this plant (e.g. ${p.fmtOut.slice(0,4).map(esc).join(', ')}), so they are not castings planned here.
+      <label style="display:block;margin-top:6px"><input type="checkbox" id="vlall"> Include them anyway</label></div>`;
+    else if(p.vendorFile && S.ui.vlAllUids) vInfo+=`<div class="banner warn">All UIDs are included, also those not in the postcast format. <label><input type="checkbox" id="vlall" checked> Include them anyway</label></div>`;
     const A=analyseUpload(rows, pids, p.vendorFile?'vendor':'synchro');
     const tile=(n,l,c,id)=>`<button class="kpi" data-ul="${id}" style="text-align:left;cursor:pointer;border:1px solid var(--line)"><div class="v num ${c||''}">${fmt(n)}</div><div class="l">${l}</div></button>`;
     const list=(arr,extra)=>arr.length?`<div class="tbl-wrap" style="max-height:260px"><table><thead><tr><th>Process</th><th>UID</th><th>Job</th><th>Tooling no.</th><th>Description</th><th class="r">Qty</th>${extra?'<th>Note</th>':''}</tr></thead><tbody>${arr.slice(0,500).map(x=>{ const pid=x.processId||E.areaCode(x.area);
@@ -1506,6 +1545,7 @@ async function showUploadPreview(p){
     const names={fresh:'Fresh UIDs',same:'Already in WIP',dupFile:'Duplicates inside the file (excluded)',other:'UID also in another stage',gone:'In app but not in file'};
     $('#uprev').querySelectorAll('[data-ul]').forEach(b=>b.onclick=()=>{ $('#ulist').innerHTML=`<h3>${names[b.dataset.ul]}</h3>`+lists[b.dataset.ul]; });
     if($('#vlonly')) $('#vlonly').onchange=e=>{ S.ui.vlOnly=e.target.checked; parseUploadSheet(); };
+    if($('#vlall')) $('#vlall').onchange=e=>{ S.ui.vlAllUids=e.target.checked; parseUploadSheet(); };
     if(A.dupFile.length) $('#ulist').innerHTML=`<h3>${names.dupFile}</h3>`+lists.dupFile;
     const go2=mode=>commitStageUpload(p, A, pids, $('#ud').value||E.todayISO(), mode, full && p.hasAreas,
       $('#urep')&&$('#urep').checked ? ($('#urfrom').value||E.addDays(E.todayISO(),1)) : null);
@@ -1559,7 +1599,7 @@ async function commitStageUpload(p, A, pids, snapDate, mode, fullFile, replanFro
       else { const origin=p.vendorFile?'vendor':'synchro'; const inF=new Set(mineRows.map(r=>normUID(r.uid)));
         await Store.update('wipp/'+pid, d=>{ d=d||{rows:[]}; const keep=d.rows.filter(r=>(r.origin||'synchro')!==origin && !inF.has(normUID(r.uid))); d.rows=keep.concat(mineRows); return d; }); }
     }
-    if(p.vendorFile){ const vp=p.vendorPid; const src=A.rowsU.filter(x=>x.vendor);
+    if(p.vendorFile) for(const vp of [...new Set(A.rowsU.map(x=>E.areaCode(x.area)))]){ const src=A.rowsU.filter(x=>x.vendor && E.areaCode(x.area)===vp);
       if(isRole('Admin')){ const have=new Set((S.cfg.vendors||[]).map(v=>vKey(v.name))); const add=[...new Set(src.map(x=>x.vendor))].filter(n=>!have.has(vKey(n)));
         if(add.length) await saveConfig(c=>{ c.vendors=c.vendors||[]; add.forEach(n=>c.vendors.push({id:uidGen('V'), name:n, code:'', pids:[vp], capMT:null, active:true})); }, 'Vendors added from vendor-wise items list: '+add.length);
         await saveConfig(c=>{ (c.vendors||[]).forEach(v=>{ if(src.some(x=>vKey(x.vendor)===vKey(v.name)) && !(v.pids||[]).includes(vp)) v.pids=[...(v.pids||[]),vp]; }); }, 'Vendors marked for '+vp); }
@@ -1851,21 +1891,47 @@ async function buildPreview(start, nDays, opts){
   relDates.forEach(d=>idx[d].forEach(pid=>{ P[d+'|'+pid]=docs[k++]; X[d+'|'+pid]=docs[k++]; }));
   const hasActuals=(d,pid)=>{ const x=X[d+'|'+pid]; return !!(x && (x.status==='Submitted' || (x.lines||[]).some(l=>(!l.source||l.source==='day') && l.actualQty!==null&&l.actualQty!==undefined&&l.actualQty!==''))); };
   const out={}; let endDate=start;
+  const VA={}; if(vendorPlanningOn()){ const vps=vendorPids(); const vd=await Store.getMany(vps.map(id=>'vend/'+id)); vps.forEach((id,i)=>VA[id]=(vd[i]&&vd[i].m)||{}); }
+  const vSel=opts.vendors||null;       // vendor-wise stages: only these vendors are (re-)planned; null = all
   for(const p of procs.filter(p=>p.type!=='HT')){
+    const vm=vpMode(p.id);
+    const keepLine=l=>opts.append || (l.bookings||[]).length || (vm && vSel && (!l.vendor || !vSel.includes(l.vendor)));   // other vendors' lines stay as they are
     const reserved={...S.reported}; const reservedDays=[]; const locked={}; const replace=[]; const fixed={};
     relDates.filter(d=>idx[d].includes(p.id)).forEach(d=>{
       const x=X[d+'|'+p.id]; const submitted=x && x.status==='Submitted';
       if(d>=start){ if(hasActuals(d,p.id)) locked[d]=true;
         else { replace.push(d);                       // re-planned – but lines already booked (search / Synchro) stay on this day
-          const pl=P[d+'|'+p.id]; const fx=pl? pl.lines.filter(l=>opts.append || (l.bookings||[]).length):[];
+          const pl=P[d+'|'+p.id]; const fx=pl? pl.lines.filter(keepLine):[];
           if(fx.length){ fixed[d]=fx; fx.forEach(l=>{ const open=Math.max(0,l.qty-bookedQty(l)); if(open) reserved[l.key]=(reserved[l.key]||0)+open; }); }
           return; } }
       if(!submitted){ const pl=P[d+'|'+p.id]; if(pl){ pl.lines.forEach(l=>{ reserved[l.key]=(reserved[l.key]||0)+l.qty; }); if(d<start) reservedDays.push(d); } }
     });
     const items=wipFor(p.id);
     const cf=S.cfOpen.filter(c=>c.processId===p.id && (c.status==='Open' || (c.status==='Planned' && replace.includes(c.plannedOn))));
-    const q=E.buildQueue(items, cf, reserved);
     const fixedOpenKg=d=>(fixed[d]||[]).reduce((s,l)=>s+Math.max(0,l.qty-bookedQty(l))*(+l.unitWt||0),0);   // still to be done on that day
+    if(vm){   // ---- Subcontract: one queue per vendor, vendor capacity MT/day, same FIFO rules; lines carry the vendor
+      const A=VA[p.id]||{}; const vOf=w=>{ const a=A[normUID(w.uid)]; return a?(a.v||(a.vn?'n:'+a.vn:'')):''; };
+      const byV={}; items.forEach(w=>{ const v=vOf(w); (byV[v]=byV[v]||[]).push(w); }); const una=byV['']||[]; delete byV[''];
+      const all=Object.keys(byV).map(v=>({v, name:vName(v)||v, n:byV[v].length, kg:byV[v].reduce((s,w)=>s+w.wt,0), cap:vendorCap(v), oldest:byV[v].map(w=>w.challanDate||w.start).filter(Boolean).sort()[0]||null, sel:!vSel||vSel.includes(v)}));
+      const merged={}; const rem=[]; let plannableKg=0;
+      for(const x of all.filter(x=>x.sel)){ const its=byV[x.v]; const keys=new Set(its.map(w=>w.key));
+        const qv=E.buildQueue(its, cf.filter(c=>keys.has(c.key)), reserved);
+        const fxo=d=>(fixed[d]||[]).filter(l=>l.vendor===x.v).reduce((s,l)=>s+Math.max(0,l.qty-bookedQty(l))*(+l.unitWt||0),0);
+        const pl=E.planNormal(p, qv, start, nDays, S.cfg.holidays, d=>locked[d]?0:Math.max(0.001, x.cap-fxo(d)/1000), ()=>x.cap);
+        x.plannableKg=qv.reduce((s,e)=>s+e.qty*(e.item.unitWt||0),0); plannableKg+=x.plannableKg;
+        x.remainingKg=pl.remaining.reduce((s,e)=>s+e.qty*(e.item.unitWt||0),0); x.daysNeeded=x.cap?Math.ceil(x.plannableKg/1000/x.cap-1e-9):null; rem.push(...pl.remaining);
+        x.plannedKg=0;
+        pl.days.forEach(d=>{ const o=merged[d.date]=merged[d.date]||{date:d.date, capKg:0, usedKg:0, locked:!!locked[d.date], fixed:fixed[d.date]||[], lines:[]};
+          if(!locked[d.date]){ o.capKg+=x.cap*1000; o.usedKg+=d.usedKg+fxo(d.date); }
+          d.lines.forEach(l=>{ const ln=lineFrom(l.item,l.qty,l.kg,l.group,l.cfIds,0); ln.vendor=x.v; ln.vendorName=x.name; o.lines.push(ln); x.plannedKg+=l.kg; }); }); }
+      Object.keys(fixed).forEach(d=>{ if(!merged[d]) merged[d]={date:d, capKg:0, usedKg:fixedOpenKg(d), locked:!!locked[d], fixed:fixed[d], lines:[]}; });
+      const days=Object.values(merged).sort((a,b)=>a.date<b.date?-1:1);
+      days.forEach(d=>{ d.lines.forEach((l,i)=>l.prio=(d.fixed||[]).length+i+1); if(d.lines.length && d.date>endDate) endDate=d.date; });
+      out[p.id]={ proc:p, days, remaining:rem, replace, reservedDays, wipKg:items.reduce((s,w)=>s+w.wt,0), plannableKg, vendorMode:true, vendors:all.sort((a,b)=>b.kg-a.kg),
+        unassigned:{n:una.length, kg:una.reduce((s,w)=>s+w.wt,0)} };
+      continue;
+    }
+    const q=E.buildQueue(items, cf, reserved);
     const pl=E.planNormal(p, q, start, nDays, S.cfg.holidays, d=>locked[d]?0:Math.max(0.001, capFor(p.id,d)-fixedOpenKg(d)/1000), d=>capFor(p.id,d));
     const days=pl.days.map(d=>({ date:d.date, capKg:locked[d.date]?d.capKg:capFor(p.id,d.date)*1000, usedKg:d.usedKg+fixedOpenKg(d.date), locked:!!locked[d.date], fixed:fixed[d.date]||[],   // capKg = full day capacity, not only the free part
       lines:d.lines.map((l,i)=>lineFrom(l.item,l.qty,l.kg,l.group,l.cfIds,(fixed[d.date]||[]).length+i+1)) }));
@@ -1934,7 +2000,7 @@ async function vPlan(m){
   const nDays=S.ui.planDays||(+S.cfg.settings.horizonDays||10);
   const hasPub=Object.entries(S.planIdx||{}).some(([d,ps])=>d>=date && ps.some(pid=>canSeeProc(pid)));
   const pmethod=S.ui.planMethod || (hasPub?'append':'replan');
-  const prev=admin && mode==='preview'? await buildPreview(date, nDays, {append:pmethod==='append'}):null;
+  const prev=admin && mode==='preview'? await buildPreview(date, nDays, {append:pmethod==='append', vendors:S.ui.planVendors||null}):null;
   m.innerHTML=head('Daily plan', 'FIFO by Start Date → Agreed Date → Job End Date → source order. Carry-forward first, then already-delayed WIP. Daily capacity from the Process Master.',
     dayNav(date)+
     (admin?`<div class="seg" role="group"><button data-m="preview" aria-pressed="${mode==='preview'}">New plan preview</button><button data-m="published" aria-pressed="${mode==='published'}">Published plan</button></div>`:''))
@@ -1975,6 +2041,7 @@ async function vPlan(m){
       ${!allDays.length&&pmethod==='append'?'<div class="small" style="color:var(--ok)">Nothing new to add – every open casting is already in the published plan. Choose “Re-plan” to put them in order again.</div>':''}
       <button class="btn heat" id="pub" ${allDays.length?'':'disabled'}>Publish day-wise plan${S.deptCtx?' – '+esc((deptById(S.deptCtx.id)||{}).name||'this department')+' only':' – all departments'}: ${fdate(date)}${endD!==date?' → '+fdate(endD):''}</button></div></div>
     ${S.deptCtx && isRole('Admin','Management')?`<div class="banner info">You are inside the department module <b>${esc((deptById(S.deptCtx.id)||{}).name||'')}</b>: publishing here plans <b>only ${S.deptCtx.pids.map(esc).join(', ')}</b>. To plan every department in one go, use <b>Publish plan (all)</b> in the left menu.</div>`:''}
+    ${vendorSelectPanel(prev, procs)}
     ${planCoverage(prev, procs)}
     ${procs.map(p=>planCard(prev[p.id], date)).join('')}
     <h2>Open carry-forward</h2>
@@ -1992,9 +2059,22 @@ async function vPlan(m){
     await audit('Carry-forward priority', sel.dataset.cfp+' → '+sel.value); derive(); go('plan'); });
   body.querySelectorAll('[data-tog]').forEach(b=>b.onclick=()=>{ const t=document.getElementById('t'+b.dataset.tog); t.hidden=!t.hidden; b.textContent=t.hidden?'Show lines':'Hide lines'; });
   $('#pub').onclick=()=>publishPlan(date, prev);
+  body.querySelectorAll('[data-vsel]').forEach(b=>b.onclick=()=>{ const all=[...body.querySelectorAll('[data-vck]')].map(x=>x.dataset.vck);
+    S.ui.planVendors=b.dataset.vsel==='all'?null:b.dataset.vsel==='none'?[]:[...body.querySelectorAll('[data-vck]:checked')].map(x=>x.dataset.vck);
+    if(S.ui.planVendors && S.ui.planVendors.length===all.length) S.ui.planVendors=null; go('plan'); });
   body.querySelectorAll('[name=pmeth]').forEach(r=>r.onchange=()=>{ S.ui.planMethod=r.value; go('plan'); });
   if($('#ptoday')) $('#ptoday').onclick=()=>{ S.ui.planDate=today; go('plan'); };
   bindOverview(body);
+}
+/* Subcontract: tick the vendors to plan; vendors not ticked keep their published lines unchanged */
+function vendorSelectPanel(prev, procs){
+  const pvs=procs.map(p=>prev[p.id]).filter(x=>x && x.vendorMode); if(!pvs.length) return '';
+  const V={}; pvs.forEach(pv=>pv.vendors.forEach(x=>{ const o=V[x.v]=V[x.v]||{v:x.v, name:x.name, n:0, kg:0, cap:x.cap, sel:x.sel, st:[]}; o.n+=x.n; o.kg+=x.kg; o.st.push(pv.proc.id); }));
+  const list=Object.values(V).sort((a,b)=>b.kg-a.kg); const nSel=list.filter(x=>x.sel).length;
+  return `<div class="panel" style="margin-bottom:12px"><div class="row" style="justify-content:space-between"><b>Vendors to plan (${nSel} of ${list.length})</b>
+      <div class="row"><button class="btn ghost sm" data-vsel="all">All</button><button class="btn ghost sm" data-vsel="none">None</button><button class="btn sm" data-vsel="apply">Plan ticked vendors</button></div></div>
+    <div class="small muted" style="margin:4px 0 8px">Castings at the vendor (challan list) and castings assigned to a vendor are planned with that vendor's MT/day, oldest first. Vendors not ticked keep their published plan as it is.</div>
+    <div class="grid g3" style="gap:4px">${list.map(x=>`<label class="small" style="display:block;padding:2px 0"><input type="checkbox" data-vck="${esc(x.v)}" ${x.sel?'checked':''} style="margin-right:6px"><b>${esc(x.name)}</b><br><span class="muted" style="margin-left:22px">${x.n} castings · ${mt(x.kg)} MT · ${fmt(x.cap,1)} MT/day · ${x.st.map(esc).join(', ')}</span></label>`).join('')}</div></div>`;
 }
 function planCard(pv, date){
   if(!pv) return '';
@@ -2006,6 +2086,15 @@ function planCard(pv, date){
   if(pv.ht) return `<div class="panel" style="margin-bottom:12px;border-left:4px solid var(--heat)"><div class="row" style="justify-content:space-between"><h3>${esc(p.id+' · '+p.name)} <span class="chip heat">Furnace loads</span></h3>
     <span class="small muted">${planned.reduce((s,d)=>s+d.batches.length,0)} load(s) · ${all.length} lines · ${mt(tot)} MT in this period</span></div>
     ${days.length?`<div class="dtiles">${tiles}</div><button class="btn ghost sm" data-tog="${p.id}" style="margin-top:8px">Show lines</button><div id="t${p.id}" hidden style="margin-top:8px">${planTable(all,true)}</div>`:'<div class="small muted">No furnace load starts in this period. Load castings to F1 or F2 in HT planning.</div>'}</div>`;
+  if(pv.vendorMode){ const V=pv.vendors.filter(x=>x.sel);
+    return `<div class="panel" style="margin-bottom:12px;border-left:4px solid var(--blue,#2b6cb0)"><div class="row" style="justify-content:space-between;align-items:flex-start">
+      <div><h3>${esc(p.id+' · '+p.name)} <span class="chip blue">Vendor-wise</span></h3><div class="small muted">WIP ${mt(pv.wipKg)} MT · to plan ${mt(pv.plannableKg)} MT with ${V.length} vendor(s) · capacity per vendor from Masters › Vendors (blank = ${fmt(+S.cfg.settings.vendorCapMT||1,1)} MT/day)</div></div>
+      <div class="kpi" style="padding:4px 10px"><div class="v num">${mt(tot)}</div><div class="l">planned MT · ${all.length} lines</div></div></div>
+      ${pv.unassigned.n?`<div class="banner warn" style="margin-top:8px">${fmt(pv.unassigned.n)} casting(s) · ${mt(pv.unassigned.kg)} MT have no vendor yet and are not planned – assign them in <b>Vendor assignment &amp; challans</b>.</div>`:''}
+      ${V.length?`<div class="tbl-wrap" style="max-height:260px;margin-top:8px"><table><thead><tr><th>Vendor</th><th class="r">Castings</th><th class="r">WIP MT</th><th class="r">MT/day</th><th class="r">Days to clear</th><th class="r">Planned MT (${days.length} days)</th><th class="r">Left after</th><th>Oldest challan / start</th></tr></thead><tbody>
+        ${V.map(x=>`<tr><td>${esc(x.name)}</td><td class="r num">${x.n}</td><td class="r num">${mt(x.kg)}</td><td class="r num">${fmt(x.cap,1)}</td><td class="r num">${x.daysNeeded??'–'}</td><td class="r num">${mt(x.plannedKg||0)}</td><td class="r num" style="color:${x.remainingKg>0?'var(--warn)':''}">${mt(x.remainingKg||0)}</td><td>${x.oldest?fdate(x.oldest):''}</td></tr>`).join('')}</tbody></table></div>`:'<div class="small muted" style="margin-top:8px">No vendor selected.</div>'}
+      ${days.length?`<div class="dtiles" style="margin-top:8px">${tiles}</div>`:''}
+      ${all.length?`<button class="btn ghost sm" data-tog="${p.id}" style="margin-top:8px">Show lines</button><div id="t${p.id}" hidden style="margin-top:8px">${planTable(all,true)}</div>`:''}</div>`; }
   const clear=pv.remaining.length?`more than ${days.length} working days – increase “Days to plan” to cover it`:`${planned.length} working day(s)`;
   const ov=S.cfg.capOverrides[date+'|'+p.id];
   return `<div class="panel" style="margin-bottom:12px"><div class="row" style="justify-content:space-between;align-items:flex-start">
@@ -2016,8 +2105,9 @@ function planCard(pv, date){
     ${all.length?`<button class="btn ghost sm" data-tog="${p.id}" style="margin-top:8px">Show lines</button><div id="t${p.id}" hidden style="margin-top:8px">${planTable(all,true)}</div>`:''}</div>`;
 }
 function planTable(lines, withDay){
-  return `<div class="tbl-wrap" style="max-height:420px"><table><thead><tr>${withDay?'<th>Plan day</th>':''}<th>#</th><th>UID</th><th>Job</th><th>Tooling no.</th><th>Description</th><th>Metallurgy</th><th>Start</th><th>Agreed</th><th>Job end</th><th>Priority</th><th class="r">Qty</th><th class="r">kg</th><th>Delay</th></tr></thead><tbody>
-    ${lines.map(l=>`<tr class="${l.delayStatus==='Delayed'||(l.groupLabel||'').startsWith('Delayed')?'rowbad':''}">${withDay?`<td>${WD[E.weekdayISO(l.day)]} ${fdate(l.day)}</td>`:''}<td class="num">${l.prio}</td><td>${esc(l.uid)}</td><td>${esc(l.job)}</td><td>${esc(toolOf(l))}</td><td class="wrap">${esc(descOf(l))}</td><td>${esc(l.met)}</td><td>${fdate(l.start)}</td><td>${fdate(l.agreed)}</td><td>${fdate(l.jobEnd)}</td>
+  const hv=lines.some(l=>l.vendorName);
+  return `<div class="tbl-wrap" style="max-height:420px"><table><thead><tr>${withDay?'<th>Plan day</th>':''}<th>#</th>${hv?'<th>Vendor</th>':''}<th>UID</th><th>Job</th><th>Tooling no.</th><th>Description</th><th>Metallurgy</th><th>Start</th><th>Agreed</th><th>Job end</th><th>Priority</th><th class="r">Qty</th><th class="r">kg</th><th>Delay</th></tr></thead><tbody>
+    ${lines.map(l=>`<tr class="${l.delayStatus==='Delayed'||(l.groupLabel||'').startsWith('Delayed')?'rowbad':''}">${withDay?`<td>${WD[E.weekdayISO(l.day)]} ${fdate(l.day)}</td>`:''}<td class="num">${l.prio}</td>${hv?`<td>${esc(l.vendorName||'')}</td>`:''}<td>${esc(l.uid)}</td><td>${esc(l.job)}</td><td>${esc(toolOf(l))}</td><td class="wrap">${esc(descOf(l))}</td><td>${esc(l.met)}</td><td>${fdate(l.start)}</td><td>${fdate(l.agreed)}</td><td>${fdate(l.jobEnd)}</td>
     <td><span class="chip ${l.group===0?'heat':l.group===1?'bad':'mute'}">${esc(l.groupLabel)}</span></td><td class="r num">${fmt(l.qty)}</td><td class="r num">${fmt(l.kg,1)}</td><td>${delayChip(l.delayStatus,l.delayDays)}</td></tr>`).join('')}</tbody></table></div>`;
 }
 function delayChip(st,days){ if(!st) return ''; const c={'Delayed':'Delayed','Due soon':'Due','On track':'On','LT not set':'LT'}[st]||'mute'; return `<span class="chip ${c}">${esc(st)}${st==='Delayed'&&days?' '+days+' d':''}</span>`; }
@@ -2119,16 +2209,16 @@ async function printPlan(dates, pids, opt){
   const docs=await Store.getMany(pairs.map(([dt,pid])=>'plan/'+dt+'/'+pid));
   const E2=s=>esc(s??''); const bat={}; S.ht.batches.forEach(b=>bat[b.id]=b);
   const pages=pairs.map(([date,pid],i)=>{ const doc=docs[i]; const p=procById(pid)||{name:pid}; if(!doc||!doc.lines.length) return '';
-    const lines=[...doc.lines].sort((a,b)=>(a.batchId||'').localeCompare(b.batchId||'')||(a.prio-b.prio));
-    const ht=lines.some(l=>l.batchId);
+    const lines=[...doc.lines].sort((a,b)=>(a.batchId||'').localeCompare(b.batchId||'')||(a.vendorName||'').localeCompare(b.vendorName||'')||(a.prio-b.prio));
+    const ht=lines.some(l=>l.batchId); const hv=lines.some(l=>l.vendorName);
     const q=lines.reduce((s,l)=>s+l.qty,0), kg=lines.reduce((s,l)=>s+l.kg,0);
     return `<section class="page"><header><div><div class="t">Daily Production Plan – ${E2(p.name)}</div>
         <div class="s">${E2(S.cfg.settings.plantName)} · Process ${E2(pid)}${p.type==='HT'?' · Furnace loads':''}</div></div>
         <div class="d"><b>${fday(date)}</b><br>${lines.length} lines · ${fmt(q)} pcs · ${mt(kg)} MT${doc.capKg?' of '+mt(doc.capKg)+' MT capacity':''}</div></header>
-      <table><thead><tr><th class="c">#</th>${ht?'<th>Furnace / load</th>':''}<th>UID</th><th>Job</th><th>Tooling no.</th><th class="desc">Description</th><th>Metallurgy</th>${opt.delay?'<th>Priority</th><th>Delay</th>':''}<th class="r">Plan qty</th><th class="r">Plan kg</th><th class="w">Actual qty</th><th class="w">Shortfall</th><th class="ww">Reason / remarks</th></tr></thead><tbody>
-      ${lines.map((l,j)=>{ const b=bat[l.batchId]; return `<tr><td class="c">${j+1}</td>${ht?`<td>${b?E2(b.furnaceId)+' · '+fdt(b.plannedStart).slice(10):''}<br><span class="m">${E2(l.batchId)}</span></td>`:''}<td class="b">${E2(l.uid)}</td><td class="nw">${E2(l.job)}</td><td class="nw">${E2(toolOf(l))}</td><td>${E2(descOf(l))}</td><td class="nw">${E2(l.met)}</td>
+      <table><thead><tr><th class="c">#</th>${ht?'<th>Furnace / load</th>':''}${hv?'<th>Vendor</th>':''}<th>UID</th><th>Job</th><th>Tooling no.</th><th class="desc">Description</th><th>Metallurgy</th>${opt.delay?'<th>Priority</th><th>Delay</th>':''}<th class="r">Plan qty</th><th class="r">Plan kg</th><th class="w">Actual qty</th><th class="w">Shortfall</th><th class="ww">Reason / remarks</th></tr></thead><tbody>
+      ${lines.map((l,j)=>{ const b=bat[l.batchId]; return `<tr><td class="c">${j+1}</td>${ht?`<td>${b?E2(b.furnaceId)+' · '+fdt(b.plannedStart).slice(10):''}<br><span class="m">${E2(l.batchId)}</span></td>`:''}${hv?`<td class="nw">${E2(l.vendorName)}</td>`:''}<td class="b">${E2(l.uid)}</td><td class="nw">${E2(l.job)}</td><td class="nw">${E2(toolOf(l))}</td><td>${E2(descOf(l))}</td><td class="nw">${E2(l.met)}</td>
         ${opt.delay?`<td class="nw">${E2(l.groupLabel)}</td><td class="nw">${l.delayStatus==='Delayed'?'Delayed '+(l.delayDays||0)+' d':E2(l.delayStatus)}</td>`:''}<td class="r">${fmt(l.qty)}</td><td class="r">${fmt(l.kg,1)}</td><td></td><td></td><td></td></tr>`; }).join('')}
-      </tbody><tfoot><tr><td colspan="${(ht?7:6)+(opt.delay?2:0)}" class="r"><b>Total</b></td><td class="r"><b>${fmt(q)}</b></td><td class="r"><b>${fmt(kg,1)}</b></td><td></td><td></td><td></td></tr></tfoot></table>
+      </tbody><tfoot><tr><td colspan="${(ht?7:6)+(hv?1:0)+(opt.delay?2:0)}" class="r"><b>Total</b></td><td class="r"><b>${fmt(q)}</b></td><td class="r"><b>${fmt(kg,1)}</b></td><td></td><td></td><td></td></tr></tfoot></table>
       <div class="sig"><div>Plan published by<br><b>${E2(doc.publishedBy)}</b> · ${fdt(doc.publishedAt)}</div><div>Handed over by (Planning)<br><br>Sign / date: ____________________</div>
         <div>Received by (${E2(p.name)})<br><br>Sign / date: ____________________</div><div>Actuals entered in app<br><br>Sign / date: ____________________</div></div>
       <div class="foot">Shortfall = Plan qty − Actual qty. Every shortfall needs a reason. Printed ${fdt(new Date().toISOString())} by ${E2(S.user.name)}.</div></section>`; }).filter(Boolean);
@@ -2193,7 +2283,7 @@ function planOverview(procs, sel, prev){
   const today=E.todayISO(); const ps=procs.filter(p=>p.type!=='HT');
   const cell={};
   if(prev){ ps.forEach(p=>{ const v=prev[p.id]; if(!v) return; v.days.forEach(d=>{ const L=[...(d.fixed||[]),...d.lines]; if(!L.length && !d.locked) return;
-      cell[d.date+'|'+p.id]={kg:L.reduce((s,l)=>s+l.kg,0), n:L.length, cap:capFor(p.id,d.date)*1000, locked:d.locked, kept:(d.fixed||[]).length}; }); }); }
+      cell[d.date+'|'+p.id]={kg:L.reduce((s,l)=>s+l.kg,0), n:L.length, cap:v.vendorMode?d.capKg:capFor(p.id,d.date)*1000, locked:d.locked, kept:(d.fixed||[]).length}; }); }); }
   else Object.entries(S.sums||{}).forEach(([d,o])=>{ if(d<E.addDays(today,-3)) return; ps.forEach(p=>{ const x=o[p.id]; if(x&&x.pq) cell[d+'|'+p.id]={kg:x.pkg, n:x.lines||0, cap:x.capKg||capFor(p.id,d)*1000, done:x.submitted}; }); });
   const days=[...new Set(Object.keys(cell).map(k=>k.split('|')[0]))].sort();
   if(!days.length) return '';
@@ -2886,7 +2976,7 @@ function vWip(m){
   const mv=routingOn() && isRole('Admin'); S.ui.wSel=S.ui.wSel||{};
   const kp=[['Total WIP',base,''],['Delayed',k(w=>w.delay.status==='Delayed'),'bad'],['Due soon',k(w=>w.delay.status==='Due soon'),'warn'],['On track',k(w=>w.delay.status==='On track'),'ok'],
     ['Planned',k(w=>w.planned&&!w.completed),''],['Completed, awaiting Synchro move',k(w=>w.completed),''],['Carry-forward',k(w=>w.cf.length>0),'warn']];
-  const keyF={Process:w=>w.processId+' · '+procName(w.processId), Metallurgy:w=>w.met||'(blank)', Customer:w=>w.cust||'(blank)', Age:w=>ageBucket(w.age), 'Start month':w=>w.start?w.start.slice(0,7):'(blank)'}[gb];
+  const keyF={Vendor:w=>w.origin==='vendor'?(w.vendor||'(vendor blank)'):'In-house – not at a vendor', Process:w=>w.processId+' · '+procName(w.processId), Metallurgy:w=>w.met||'(blank)', Customer:w=>w.cust||'(blank)', Age:w=>ageBucket(w.age), 'Start month':w=>w.start?w.start.slice(0,7):'(blank)'}[gb];
   const grp={}; list.forEach(w=>{ const g=grp[keyF(w)]=grp[keyF(w)]||{n:0,q:0,kg:0,del:0,due:0,pl:0,cm:0,cf:0}; g.n++; g.q+=w.qty; g.kg+=w.wt; if(w.delay.status==='Delayed') g.del++; if(w.delay.status==='Due soon') g.due++; if(w.planned) g.pl++; if(w.completed) g.cm++; if(w.cf.length) g.cf++; });
   const order=gb==='Age'?['0–7 days','8–15 days','16–30 days','31–60 days','61–90 days','Over 90 days','Unknown']:null;
   const gk=Object.keys(grp).sort(order?(a,b)=>order.indexOf(a)-order.indexOf(b):gb==='Start month'?undefined:(a,b)=>grp[b].kg-grp[a].kg);
@@ -2895,7 +2985,7 @@ function vWip(m){
      <select id="ws">${['All','Delayed','Due soon','On track','LT not set','Planned','Completed','Carry-forward','Waiting'].map(s=>`<option ${s===st?'selected':''}>${s}</option>`).join('')}</select>
      <input id="wq" placeholder="Search UID, job, tooling no., description" value="${esc(S.ui.wQ||'')}" style="width:220px"><button class="btn ghost" id="wx">Export CSV</button><button class="btn" id="wpr">Print WIP…</button>`)
    +`<div class="kpis">${kp.map(([l,a,c])=>`<div class="kpi ${a.length&&c?c:''}"><div class="v num">${fmt(a.length)}</div><div class="l">${l} · ${mt(a.reduce((s,w)=>s+w.wt,0))} MT</div></div>`).join('')}</div>
-    <div class="row" style="margin:18px 0 8px;justify-content:space-between"><h2 style="margin:0">WIP by ${gb.toLowerCase()}</h2><div class="seg">${['Process','Metallurgy','Customer','Age','Start month'].map(g=>`<button data-g="${g}" aria-pressed="${g===gb}">${g}</button>`).join('')}</div></div>
+    <div class="row" style="margin:18px 0 8px;justify-content:space-between"><h2 style="margin:0">WIP by ${gb.toLowerCase()}</h2><div class="seg">${[...(base.some(w=>vendorPids().includes(w.processId))?['Vendor']:[]),'Process','Metallurgy','Customer','Age','Start month'].map(g=>`<button data-g="${g}" aria-pressed="${g===gb}">${g}</button>`).join('')}</div></div>
     <div class="tbl-wrap" style="max-height:340px"><table><thead><tr><th>${gb}</th><th class="r">Lines</th><th class="r">Qty</th><th class="r">MT</th><th class="r">Delayed</th><th class="r">Due soon</th><th class="r">Planned</th><th class="r">Completed</th><th class="r">Carry-fwd</th></tr></thead><tbody>
     ${gk.map(g=>{ const v=grp[g]; return `<tr><td>${esc(g)}</td><td class="r num">${v.n}</td><td class="r num">${fmt(v.q)}</td><td class="r num">${mt(v.kg)}</td><td class="r num">${v.del}</td><td class="r num">${v.due}</td><td class="r num">${v.pl}</td><td class="r num">${v.cm}</td><td class="r num">${v.cf}</td></tr>`; }).join('')}</tbody></table></div>
     <h2>WIP lines (${fmt(list.length)}${list.length>400?', first 400 shown – export for all':''})</h2>
@@ -2992,10 +3082,10 @@ const REVIEW_SECS=[['cockpit','Cockpit'],['summary','Summary – day / week / mo
 function deptTabs(dep){
   const pids=dep.processes.filter(id=>{ const p=procById(id); return p && p.active && (isRole('Admin','Management') || (S.user.processes||[]).includes(id)); });
   const hasHT=pids.some(id=>procById(id).type==='HT'), hasNormal=pids.some(id=>procById(id).type!=='HT');
-  return [['overview','Overview'],['wip','WIP status'],['plan','Day plan'],
+  return [['overview','Overview'],['wip','WIP status'],['plan',pids.some(vpMode)?'Vendor-wise plan':'Day plan'],
     hasNormal && isRole('Admin','Department User')?['exec','Execution entry']:null,
     hasHT?['ht','Furnace loads']:null, hasHT?['htdash','HT dashboard']:null, hasHT && isRole('Admin','HT User')?['recipes','HT recipes']:null,
-    pids.some(id=>vendorPids().includes(id))?['vendors','Vendor planning']:null,
+    pids.some(id=>vendorPids().includes(id))?['vendors',vendorPlanningOn()?'Vendor assignment & challans':'Vendor planning']:null,
     ['upload','Upload Synchro WIP'],['booking','Upload Synchro booking']].filter(Boolean);
 }
 
@@ -3897,16 +3987,24 @@ const vendorPids=()=>(S.cfg.settings.vendorPids && S.cfg.settings.vendorPids.len
 const vendorsFor=pid=>(S.cfg.vendors||[]).filter(v=>v.active!==false && (v.pids||[]).includes(pid)).sort((a,b)=>a.name.localeCompare(b.name));
 const vName=id=>{ if(String(id||'').startsWith('n:')) return id.slice(2)+' (not in vendor list)'; const v=(S.cfg.vendors||[]).find(x=>x.id===id); return v?v.name:''; };
 const vKey=s=>String(s||'').toLowerCase().replace(/^\s*m\s*\/\s*s\.?\s*/,'').replace(/[^a-z0-9]/g,'');
+/* Subcontract module (Release 1.13): the vendor stages are planned vendor-wise – each vendor has its own queue and MT/day */
+const vendorPlanningOn=()=>!!S.cfg.settings.vendorPlanning;
+const vpMode=pid=>vendorPlanningOn() && vendorPids().includes(pid);
+const vendorCap=id=>{ const v=(S.cfg.vendors||[]).find(x=>x.id===id); return +(v&&v.capMT)||+S.cfg.settings.vendorCapMT||1; };
+/* stage of a casting on a vendor list: the vendor stage the vendor is marked for in Masters › Vendors, else the stage chosen on upload */
+const vendorStageOf=(name, def)=>{ const v=(S.cfg.vendors||[]).find(x=>vKey(x.name)===vKey(name)); const ps=((v&&v.pids)||[]).filter(id=>vendorPids().includes(id)); return ps.length===1?ps[0]:def; };
 
 /* ---------- Masters › Vendors (Admin) ---------- */
 function vVendors(mb){
   const list=JSON.parse(JSON.stringify(S.cfg.vendors||[])); const vp=vendorPids();
   const allP=sortedProcs().filter(p=>p.active && !p.mergedInto && p.type!=='HT');
   const draw=()=>{
-    mb.innerHTML=`<p class="small muted">Vendors who receive castings with a challan. Tick the process(es) each vendor works for; capacity (MT/day) is optional and only used to show the vendor load.</p>
+    mb.innerHTML=`<p class="small muted">Vendors who receive castings with a challan. Tick the stage(s) each vendor works for – a vendor with exactly one stage ticked gets its castings from the subcontractor list in that stage. Capacity (MT/day) is the vendor's daily load in vendor-wise planning; blank = the default below.</p>
       <div class="panel"><div class="row" style="align-items:flex-end">
         <label class="field">Upload vendor list (Excel)<input type="file" id="vdf" accept=".xls,.xlsx,.csv"></label>
         <span class="small muted">A column with the vendor / sub-contractor / party name is needed; optional: code, process or department, capacity. The vendor stage file (Sub Contractor Name) works too.</span></div><div id="vdprev" style="margin-top:10px"></div></div>
+      <div class="panel" style="margin:10px 0;background:var(--soft)"><div class="row"><label><input type="checkbox" id="vpon" ${vendorPlanningOn()?'checked':''}> <b>Subcontract module</b> – plan the processes below vendor-wise (one queue per vendor, vendor MT/day, vendors chosen when publishing)</label>
+        <label class="field">Default MT/day per vendor<input type="number" id="vcapd" step="0.1" min="0.1" value="${S.cfg.settings.vendorCapMT??1}" style="width:90px"></label></div></div>
       <div class="row" style="margin:10px 0"><b>Processes with vendor challans:</b>${allP.map(p=>`<label class="small"><input type="checkbox" data-vpp="${p.id}" ${vp.includes(p.id)?'checked':''}> ${esc(p.id+' '+p.name)}</label>`).join(' ')}</div>
       <div class="tbl-wrap" style="max-height:520px"><table><thead><tr><th>Vendor name</th><th>Code</th>${vp.map(id=>`<th>${esc(id+' '+procName(id))}</th>`).join('')}<th class="r">Capacity MT/day</th><th>Active</th><th></th></tr></thead><tbody>
         ${list.map((v,i)=>`<tr><td><input data-vi="${i}" data-vf="name" value="${esc(v.name)}" style="width:260px"></td><td><input data-vi="${i}" data-vf="code" value="${esc(v.code||'')}" style="width:90px"></td>
@@ -3920,6 +4018,8 @@ function vVendors(mb){
     $('#vdadd').onclick=()=>{ list.push({id:uidGen('V'), name:'', code:'', pids:[...vp], capMT:null, active:true}); draw(); };
     mb.querySelectorAll('[data-vpp]').forEach(x=>x.onchange=async()=>{ const sel=[...mb.querySelectorAll('[data-vpp]:checked')].map(y=>y.dataset.vpp);
       await saveConfig(c=>{ c.settings.vendorPids=sel; }, 'Vendor challan processes: '+sel.join(', ')); vVendors(mb); });
+    $('#vpon').onchange=async e=>{ const on=e.target.checked; await saveConfig(c=>{ c.settings.vendorPlanning=on; }, 'Subcontract module (vendor-wise planning) '+(on?'on':'off')); renderNav(); vVendors(mb); };
+    $('#vcapd').onchange=async e=>{ const v=+e.target.value; if(!(v>0)) return toast('Enter MT/day above 0.',true); await saveConfig(c=>{ c.settings.vendorCapMT=v; }, 'Default vendor capacity '+v+' MT/day'); toast('Default vendor capacity saved.'); };
     $('#vdsave').onclick=async()=>{ const clean=list.filter(v=>String(v.name||'').trim());
       const seen={}; for(const v of clean){ const k=vKey(v.name); if(seen[k]) return toast('Vendor “'+v.name+'” is listed twice.',true); seen[k]=1; v.name=v.name.trim(); }
       await saveConfig(c=>{ c.vendors=clean; }, 'Vendors ('+clean.length+')'); toast('Vendors saved.'); vVendors(mb); };
