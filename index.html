@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Production Planning – Day-wise | AMTC Foundry</title>
-<!-- Production Planning – day-wise · Release 1.10 (04-Dec-2026: “WIP counts as” per stage in Masters › Departments; Synchro 1120 Inspection after Rough M/cing counted as Finish Fettling WIP) · Release 1.9 (04-Dec-2026: faster opening) · Prepared by Arun Kumar – Operations. Single-file app: vanilla JS, SheetJS (Excel import), Chart.js, Firebase (Auth + Firestore). -->
+<!-- Production Planning – day-wise · Release 1.11 (04-Dec-2026: WIP upload defaults to “Update the stage” – castings no longer in the Synchro file leave WIP; warning before “Add only”) · Release 1.10 (04-Dec-2026: “WIP counts as” per stage in Masters › Departments; Synchro 1120 Inspection after Rough M/cing counted as Finish Fettling WIP) · Release 1.9 (04-Dec-2026: faster opening) · Prepared by Arun Kumar – Operations. Single-file app: vanilla JS, SheetJS (Excel import), Chart.js, Firebase (Auth + Firestore). -->
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans:wght@400;500;600&family=IBM+Plex+Sans+Condensed:wght@400;500;600&display=swap" rel="stylesheet" media="print" onload="this.media='all'">
 <style>
@@ -1484,7 +1484,8 @@ async function showUploadPreview(p){
     const tile=(n,l,c,id)=>`<button class="kpi" data-ul="${id}" style="text-align:left;cursor:pointer;border:1px solid var(--line)"><div class="v num ${c||''}">${fmt(n)}</div><div class="l">${l}</div></button>`;
     const list=(arr,extra)=>arr.length?`<div class="tbl-wrap" style="max-height:260px"><table><thead><tr><th>Process</th><th>UID</th><th>Job</th><th>Tooling no.</th><th>Description</th><th class="r">Qty</th>${extra?'<th>Note</th>':''}</tr></thead><tbody>${arr.slice(0,500).map(x=>{ const pid=x.processId||E.areaCode(x.area);
         return `<tr><td>${esc(pid)}</td><td><b>${esc(x.uid)}</b></td><td>${esc(x.job)}</td><td>${esc(x.die)}</td><td>${esc(x.desc)}</td><td class="r num">${fmt(x.qty)}</td>${extra?`<td class="small">${esc(extra(x))}</td>`:''}</tr>`; }).join('')}</tbody></table></div>`:'<div class="empty" style="padding:12px">None.</div>';
-    const mode0=S.ui.upMode||'add';
+    const mode0='update';   // the Synchro file is the full WIP of the day: every upload starts on Update; “Add only” must be chosen each time      // the Synchro file is the full WIP of the day: castings missing from it have moved on
+    const goneMT=A.gone.reduce((t,x)=>t+(+x.wt||0),0)/1000;
     $('#uprev').innerHTML=vInfo+`<div class="banner info">Sheet “${esc(p.sheet)}”: ${fmt(rows.length)} WIP lines for ${[...new Set(rows.map(x=>E.areaCode(x.area)))].map(id=>esc(id+' '+procName(id))).join(', ')||'–'}.${other?` ${fmt(other)} lines of other processes are ignored.`:''}</div>
       <h3 style="margin-top:6px">Duplicate check before upload</h3>
       <div class="kpis" style="margin-bottom:10px">
@@ -1495,8 +1496,8 @@ async function showUploadPreview(p){
         ${tile(A.gone.length,'In app but not in file','', 'gone')}</div>
       <div id="ulist"></div>
       <div class="panel" style="margin-top:10px;background:var(--soft)"><b>Upload mode</b>
-        <label style="display:block;margin-top:6px"><input type="radio" name="umode" value="add" ${mode0==='add'?'checked':''}> <b>Add fresh UIDs only</b> – adds the ${fmt(A.fresh.length)} fresh lines; lines already in WIP and duplicates are skipped; nothing is removed.</label>
-        <label style="display:block;margin-top:4px"><input type="radio" name="umode" value="update" ${mode0==='update'?'checked':''}> <b>Update the stage from this file</b> (daily refresh) – adds ${fmt(A.fresh.length)} fresh, keeps ${fmt(A.same.length)}, removes ${fmt(A.gone.length)} that are no longer in the file; duplicates inside the file are excluded.</label></div>
+        <label style="display:block;margin-top:6px"><input type="radio" name="umode" value="update" ${mode0==='update'?'checked':''}> <b>Update the stage from this file</b> (daily Synchro WIP – recommended) – adds ${fmt(A.fresh.length)} fresh, keeps ${fmt(A.same.length)}, removes ${fmt(A.gone.length)}${A.gone.length?' ('+fmt(goneMT,2)+' MT)':''} that are no longer in the file because they moved to the next stage or were dispatched; duplicates inside the file are excluded.</label>
+        <label style="display:block;margin-top:4px"><input type="radio" name="umode" value="add" ${mode0==='add'?'checked':''}> <b>Add fresh UIDs only</b> – only for a partial list (e.g. a few extra castings): adds the ${fmt(A.fresh.length)} fresh lines and removes nothing${A.gone.length?` – <span style="color:var(--bad)">${fmt(A.gone.length)} line(s) not in this file would stay in WIP</span>`:''}.</label></div>
       ${(()=>{ const tm=E.addDays(E.todayISO(),1); const np=pids.filter(id=>procById(id) && procById(id).type!=='HT' && Object.keys(S.planIdx||{}).some(d=>d>=tm && S.planIdx[d].includes(id)));
          return np.length?`<div class="panel" style="margin-top:10px;background:var(--soft)"><label><input type="checkbox" id="urep" checked> <b>Re-plan the published days</b> of ${np.map(esc).join(', ')} from <input type="date" id="urfrom" value="${tm}" style="width:auto"> after the upload</label>
            <div class="small muted" style="margin-top:4px">All open castings (old and new) are re-sequenced: carry-forward first, then delayed, then oldest Start Date. Each day is filled up to its capacity (e.g. 5 MT); newer castings move to later days. Days with entered actuals and lines already booked stay unchanged. The number of planned days stays the same.</div></div>`:''; })()}
@@ -1504,11 +1505,16 @@ async function showUploadPreview(p){
     const lists={fresh:list(A.fresh), same:list(A.same), dupFile:list(A.dupFile,()=> 'second line with the same UID in this process – excluded'), other:list(A.otherStage,x=>'also in '+[...A.stageOf[normUID(x.uid)]].filter(pid=>pid!==E.areaCode(x.area)).map(pid=>pid+' '+procName(pid)).join(', ')), gone:list(A.gone,()=> 'removed only in “Update” mode')};
     const names={fresh:'Fresh UIDs',same:'Already in WIP',dupFile:'Duplicates inside the file (excluded)',other:'UID also in another stage',gone:'In app but not in file'};
     $('#uprev').querySelectorAll('[data-ul]').forEach(b=>b.onclick=()=>{ $('#ulist').innerHTML=`<h3>${names[b.dataset.ul]}</h3>`+lists[b.dataset.ul]; });
-    $('#uprev').querySelectorAll('[name=umode]').forEach(r=>r.onchange=()=>{ S.ui.upMode=r.value; });
     if($('#vlonly')) $('#vlonly').onchange=e=>{ S.ui.vlOnly=e.target.checked; parseUploadSheet(); };
     if(A.dupFile.length) $('#ulist').innerHTML=`<h3>${names.dupFile}</h3>`+lists.dupFile;
-    $('#ugo').onclick=()=>commitStageUpload(p, A, pids, $('#ud').value||E.todayISO(), $('#uprev').querySelector('[name=umode]:checked').value, full && p.hasAreas,
+    const go2=mode=>commitStageUpload(p, A, pids, $('#ud').value||E.todayISO(), mode, full && p.hasAreas,
       $('#urep')&&$('#urep').checked ? ($('#urfrom').value||E.addDays(E.todayISO(),1)) : null);
+    $('#ugo').onclick=()=>{ const mode=$('#uprev').querySelector('[name=umode]:checked').value;
+      if(mode!=='add' || !A.gone.length) return go2(mode);
+      // “Add only” with a full Synchro file keeps castings that have already moved on – the WIP (lines, MT, delayed) then grows with every upload
+      modal('Keep castings that are no longer in this file?', `<p><b>${fmt(A.gone.length)} line(s) – ${fmt(goneMT,2)} MT</b> are in the app's WIP but not in this Synchro file. Usually they have moved to the next stage or were dispatched.</p>
+        <p>With <b>Add fresh UIDs only</b> they stay in WIP, so WIP, MT and delayed lines are overstated and they can be planned again. Use Update for the daily Synchro file.</p>`,
+        [{label:'Update instead (recommended)', cls:'heat', fn:async()=>{ await go2('update'); }}, {label:'Add only, keep them', fn:async()=>{ await go2('add'); }}]); };
     return;
   }
   p.rows=analyseUpload(p.rows, []).rowsU;        // routing mode: remove duplicates inside the file first
