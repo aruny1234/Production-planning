@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Production Planning – Day-wise | AMTC Foundry</title>
-<!-- Production Planning – day-wise · Release 1.8 (28-Nov-2026: furnaces available by default; breakdown / maintenance reported with reason; downtime log) · Prepared by Arun Kumar – Operations. Single-file app: vanilla JS, SheetJS (Excel import), Chart.js, Firebase (Auth + Firestore). -->
+<!-- Production Planning – day-wise · Release 1.10 (04-Dec-2026: “WIP counts as” per stage in Masters › Departments; Synchro 1120 Inspection after Rough M/cing counted as Finish Fettling WIP) · Release 1.9 (04-Dec-2026: faster opening) · Prepared by Arun Kumar – Operations. Single-file app: vanilla JS, SheetJS (Excel import), Chart.js, Firebase (Auth + Firestore). -->
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans:wght@400;500;600&family=IBM+Plex+Sans+Condensed:wght@400;500;600&display=swap" rel="stylesheet" media="print" onload="this.media='all'">
 <style>
@@ -251,10 +251,11 @@ table.hmt td.hc{color:#fff;font-weight:600;text-align:center;font-size:12px;min-
 #nav button.grp.open{background:rgba(255,255,255,.06)}
 
 </style>
-<script src="lib/chart.umd.min.js"></script>
-<script>window.Chart||document.write('<script src="https://cdnjs.cloudflare.com/ajax/libs/Chart.js/4.4.1/chart.umd.min.js"><\/script>')</script>
-<script src="lib/xlsx.full.min.js"></script>
-<script>window.XLSX||document.write('<script src="https://cdnjs.cloudflare.com/ajax/libs/xlsx/0.18.5/xlsx.full.min.js"><\/script>')</script>
+<!-- Chart.js and SheetJS (lib folder) are loaded by the app when first needed, so the page opens without waiting for them -->
+<link rel="preconnect" href="https://www.gstatic.com" crossorigin>
+<link rel="preconnect" href="https://firestore.googleapis.com" crossorigin>
+<link rel="preconnect" href="https://identitytoolkit.googleapis.com" crossorigin>
+<link rel="preconnect" href="https://securetoken.googleapis.com" crossorigin>
 </head>
 <body>
 <div id="root"></div>
@@ -553,9 +554,7 @@ const Store={
   mode:'local', db:null, dir:null, me:Math.random().toString(36).slice(2),
   async init(){
     if(FIREBASE_CONFIG){
-      await loadScript('https://www.gstatic.com/firebasejs/10.12.2/firebase-app-compat.js');
-      await loadScript('https://www.gstatic.com/firebasejs/10.12.2/firebase-auth-compat.js');
-      await loadScript('https://www.gstatic.com/firebasejs/10.12.2/firebase-firestore-compat.js');
+      await loadScripts(['app','auth','firestore'].map(k=>'https://www.gstatic.com/firebasejs/10.12.2/firebase-'+k+'-compat.js'));   // downloaded together, run in order
       firebase.initializeApp(FIREBASE_CONFIG); this.db=firebase.firestore(); this.auth=firebase.auth(); this.mode='firebase'; return;
     }
     if(DATA_STORAGE==='folder') this.mode='folder';
@@ -633,9 +632,36 @@ const Store={
       if(!ch) t.set(ref,out); else { ch.parts.forEach((x,i)=>t.set(col.doc(id+'~'+i),{s:x})); t.set(ref,ch.main); } });
     return out;
   },
+  /* Firebase only: every existing document whose path lies between lo (included) and hi (excluded), e.g. all actuals of 21 days,
+     in ONE query instead of one read per possible document (missing documents are not read and not billed).
+     Returns {path: data} or null when not available (other storage, or security rules without the list permission) – callers then read one by one. */
+  async scan(lo, hi){
+    if(this.mode!=='firebase' || this.noScan) return null;
+    try{
+      const FP=firebase.firestore.FieldPath.documentId(), col=this.db.collection(COLLECTION);
+      const qs=await col.where(FP,'>=',this.id(lo)).where(FP,'<',this.id(hi)).get();
+      const main={}, parts={};
+      qs.forEach(d=>{ const id=d.id, t=id.indexOf('~'); if(t>0){ (parts[id.slice(0,t)]=parts[id.slice(0,t)]||{})[id.slice(t+1)]=(d.data()||{}).s; } else main[id]=d.data(); });
+      const out={};
+      for(const [id,v] of Object.entries(main)){ let val=v;
+        if(v && v.__chunks){ const p=parts[id]||{}, ix=[...Array(v.__chunks).keys()];
+          val= ix.every(i=>typeof p[i]==='string') ? JSON.parse(ix.map(i=>p[i]).join('')) : await this.joinChunks(id, v.__chunks); }
+        out[id.replace(/__/g,'/')]=val; }
+      return out;
+    }catch(e){ if(/permission|insufficient/i.test((e.code||'')+' '+e.message)){ this.noScan=true; console.warn('Range read refused by the Firestore rules – reading documents one by one. Publish the Release 1.9 firestore.rules for faster loading.'); return null; } throw e; }
+  },
   async getMany(paths){ if(this.mode==='folder'){ const out=[]; for(let i=0;i<paths.length;i+=12) out.push(...await Promise.all(paths.slice(i,i+12).map(p=>this.get(p)))); return out; } return Promise.all(paths.map(p=>this.get(p))); }
 };
-function loadScript(src){ return new Promise((res,rej)=>{ const s=document.createElement('script'); s.src=src; s.onload=res; s.onerror=()=>rej(new Error('Could not load '+src+' – check the internet connection.')); document.head.appendChild(s); }); }
+function loadScript(src){ return new Promise((res,rej)=>{ const s=document.createElement('script'); s.src=src; s.onload=res; s.onerror=()=>{ s.remove(); rej(new Error('Could not load '+src+' – check the internet connection.')); }; document.head.appendChild(s); }); }
+/* several scripts: downloaded at the same time, executed in the given order */
+function loadScripts(list){ return Promise.all(list.map(src=>new Promise((res,rej)=>{ const s=document.createElement('script'); s.src=src; s.async=false; s.onload=res; s.onerror=()=>rej(new Error('Could not load '+src+' – check the internet connection.')); document.head.appendChild(s); }))); }
+/* Chart.js (charts) and SheetJS (Excel read / export) are loaded only when first needed: lib folder first, internet copy as fallback */
+const LIBS={ chart:{local:'lib/chart.umd.min.js', cdn:'https://cdnjs.cloudflare.com/ajax/libs/Chart.js/4.4.1/chart.umd.min.js', ok:()=>typeof Chart!=='undefined'},
+             xlsx:{local:'lib/xlsx.full.min.js', cdn:'https://cdnjs.cloudflare.com/ajax/libs/xlsx/0.18.5/xlsx.full.min.js', ok:()=>typeof XLSX!=='undefined'} };
+const libLoading={};
+function needLib(k){ const L=LIBS[k]; if(L.ok()) return Promise.resolve(true);
+  return libLoading[k]=libLoading[k]||loadScript(L.local).catch(()=>loadScript(L.cdn)).then(()=>{ if(!L.ok()) throw new Error(k+' did not load'); if(k==='chart') chartDefaults(); return true; })
+    .catch(e=>{ delete libLoading[k]; throw new Error((k==='xlsx'?'The Excel reader':'The chart library')+' could not be loaded – check the internet connection or the lib folder next to index.html.'); }); }
 
 /* ===================== DEFAULT MASTER DATA ===================== */
 const E=ENGINE;
@@ -718,7 +744,7 @@ function csv(name, rows){
 }
 
 /* ===================== LOAD & DERIVE ===================== */
-async function loadConfig(){ S.cfg=await Store.get('config'); if(!S.cfg){ S.cfg=defaultConfig(); await Store.set('config',S.cfg); }
+async function loadConfig(pre){ S.cfg=pre!==undefined?pre:await Store.get('config'); S.cfgAt=Date.now(); if(!S.cfg){ S.cfg=defaultConfig(); await Store.set('config',S.cfg); }
   if(!S.cfg.routes) S.cfg.routes=defaultRoutes(); if(!S.cfg.departments) S.cfg.departments=DEFAULT_DEPTS(); S.cfg.settings.wipMode=S.cfg.settings.wipMode||'Synchro snapshot'; S.cfg.settings.entryStages=S.cfg.settings.entryStages||'1060'; }
 async function saveConfig(mut, what){
   S.cfg=await Store.update('config', c=>{ c=c||defaultConfig(); if(!c.departments) c.departments=DEFAULT_DEPTS(); if(!c.routes) c.routes=defaultRoutes(); mut(c); return c; });
@@ -726,28 +752,33 @@ async function saveConfig(mut, what){
   if(what) await audit('Master change', what);
 }
 async function loadAll(){
-  await loadConfig();
+  const t0=Date.now();
+  if(!(S.cfg && S.cfgAt && t0-S.cfgAt<5000)) await loadConfig();      // settings were just read at sign-in: not again
   if(S.user && S.user.role==='Admin') await migrateMerge();
-  S.wipMeta=await Store.get('wip/meta');
-  S.wipRows=await readWip(S.wipMeta);
-  S.cfOpen=((await Store.get('cf/open'))||{list:[]}).list;
-  S.ht=(await Store.get('ht/active'))||{batches:[]};
-  S.htProgress=(await Store.get('ht/progress'))||{};
-  S.fstat=(await Store.get('ht/fstat'))||{}; applyFurnState();
+  /* all independent documents are requested at the same time (one waiting time instead of one per document) */
   const y=+E.todayISO().slice(0,4);
-  const [s1,s0,n1,n0]=await Store.getMany(['sum/'+y,'sum/'+(y-1),'snap/'+y,'snap/'+(y-1)]);
+  const [meta, cf, ht, htp, fst, s1, s0, n1, n0, idx]=await Store.getMany(['wip/meta','cf/open','ht/active','ht/progress','ht/fstat','sum/'+y,'sum/'+(y-1),'snap/'+y,'snap/'+(y-1),'planidx']);
+  S.wipMeta=meta;
+  S.cfOpen=(cf||{list:[]}).list;
+  S.ht=ht||{batches:[]};
+  S.htProgress=htp||{};
+  S.fstat=fst||{}; applyFurnState();
   S.sums=Object.assign({}, (s0||{}).d||{}, (s1||{}).d||{});
   S.snaps=Object.assign({}, (n0||{}).d||{}, (n1||{}).d||{});
-  S.planIdx=((await Store.get('planidx'))||{dates:{}}).dates;
-  await loadReported();
-  await loadPlannedKeys();
-  derive(); S.loadedAt=Date.now();
+  S.planIdx=(idx||{dates:{}}).dates;
+  const [rows]=await Promise.all([readWip(S.wipMeta), loadReported(), loadPlannedKeys()]);
+  S.wipRows=rows;
+  derive(); S.loadedAt=Date.now(); S.loadMs=S.loadedAt-t0;
+  const ls=document.getElementById('lstat'); if(ls) ls.textContent=loadStat();
 }
+const loadStat=()=>S.loadedAt?'Data loaded '+new Date(S.loadedAt).toTimeString().slice(0,5)+(S.loadMs!=null?' · '+(S.loadMs/1000).toFixed(1)+' s':''):'';
 async function loadPlannedKeys(){
   S.planKeys={}; const today=E.todayISO();
   const paths=[]; Object.entries(S.planIdx||{}).forEach(([d,pids])=>{ if(d>=today) pids.forEach(p=>paths.push('plan/'+d+'/'+p)); });
   S.planDateOf={};
-  (await Store.getMany(paths)).forEach(doc=>{ if(doc) (doc.lines||[]).forEach(l=>{ S.planKeys[l.key]=(S.planKeys[l.key]||0)+l.qty; if(!S.planDateOf[l.key]||doc.date<S.planDateOf[l.key]) S.planDateOf[l.key]=doc.date; }); });
+  const sc=await Store.scan('plan/'+today, 'plan/~');          // all plan days from today on, in one read
+  const docs=sc? paths.map(p=>sc[p]||null) : await Store.getMany(paths);
+  docs.forEach(doc=>{ if(doc) (doc.lines||[]).forEach(l=>{ S.planKeys[l.key]=(S.planKeys[l.key]||0)+l.qty; if(!S.planDateOf[l.key]||doc.date<S.planDateOf[l.key]) S.planDateOf[l.key]=doc.date; }); });
 }
 /* actuals already reported but probably not yet moved in Synchro (protects against planning an item twice) */
 async function loadReported(){
@@ -757,7 +788,8 @@ async function loadReported(){
   const from=E.addDays(to,-21);               // back-dated bookings (e.g. booked today for 2 days ago) are found too
   const dates=[]; for(let d=from; d<=to; d=E.addDays(d,1)) dates.push(d);
   const paths=[]; dates.forEach(d=>S.cfg.processes.forEach(p=>paths.push('exec/'+d+'/'+p.id)));
-  const docs=await Store.getMany(paths);
+  const sc=await Store.scan('exec/'+from, 'exec/'+E.addDays(to,1));   // only the actuals that exist, in one read
+  const docs=sc? paths.map(p=>sc[p]||null) : await Store.getMany(paths);
   const upAt=pid=>{ const ps=S.wipMeta.procSnap&&S.wipMeta.procSnap[pid]; return (ps&&ps.at)||S.wipMeta.uploadedAt||''; };
   docs.forEach(doc=>{ if(!doc) return; (doc.lines||[]).forEach(l=>{
     const counts=doc.status==='Submitted'||l.batchId||(l.source&&l.source!=='day'); if(!counts || !(+l.actualQty>0)) return;
@@ -792,7 +824,7 @@ async function boot(){
   const root=$('#root');
   root.innerHTML='<div class="login"><div style="color:#fff">Starting…</div></div>';
   clearTimeout(S.watchdog); S.watchdog=setTimeout(()=>{ if(!S.user && !document.getElementById('lf') && !document.getElementById('cf')) showStuck(); }, 25000);
-  try{ await Store.init();
+  try{ await Store.init(); needLib('chart').catch(()=>{});
     if(Store.mode==='folder') bootMsg('Looking for the data folder saved on this PC…');
     if(Store.mode==='folder'){ if(!Store.folderSupported()) return showFolderUnsupported(); if(!(await Store.folderReady())) return showConnectFolder();
       if(!S.folderChecked){ await folderSelfTest(); S.folderChecked=true; } }
@@ -913,10 +945,11 @@ async function afterFbSignIn(fu){
   if(!Store.auth.currentUser || Store.auth.currentUser.uid!==fu.uid) return;   // stale event (account was just removed)
   if(S.startedUid===fu.uid && S.user) return;                                    // already signed in (avoid starting twice)
   try{
+    const cfgP=Store.get('config').catch(()=>undefined);       // read together with the access list (refused for non-members – then read again below)
     const acc=await getAccess();
     const role=acc && acc.uids && acc.uids[fu.uid];
     if(!role){ S.loginMsg='This account is not authorised. Ask the administrator.'; await Store.auth.signOut(); return; }
-    await loadConfig();
+    await loadConfig(await cfgP);
     const rec=S.cfg.users.find(u=>u.uid===fu.uid) || {name:fu.email.split('@')[0], username:fu.email.split('@')[0], processes:[]};
     S.user={...rec, role}; S.startedUid=fu.uid; startApp();
   }catch(e){ console.error(e); S.loginMsg='Could not open the database: '+e.message+'. Check the Firestore security rules.'; await Store.auth.signOut(); }
@@ -1000,13 +1033,14 @@ async function startApp(){
     <button class="notif" id="notif" type="button"></button>
     <div class="nav" id="nav"></div>
     <div class="who"><b>${esc(S.user.name)}</b>${esc(S.user.role)}${S.user.processes&&S.user.processes.length?' · '+S.user.processes.map(esc).join(', '):''}
-      <br><span>${Store.mode==='local'?'Trial mode (this browser)':Store.mode==='folder'?'Data folder: '+esc(Store.dir.name):'Shared database'}</span><br><button id="lref">Refresh data</button> <button id="lpw">Change password</button> <button id="lo">Sign out</button></div></nav>
+      <br><span>${Store.mode==='local'?'Trial mode (this browser)':Store.mode==='folder'?'Data folder: '+esc(Store.dir.name):'Shared database'}</span><br><span id="lstat">${loadStat()}</span><br><button id="lref">Refresh data</button> <button id="lpw">Change password</button> <button id="lo">Sign out</button></div></nav>
     <main id="main"></main></div>`;
   $('#lref').onclick=async()=>{ S.loadedAt=0; go(S.view); };
   $('#notif').onclick=()=>openNotices();
   $('#lpw').onclick=()=>changeMyPassword();
   $('#lo').onclick=async()=>{ S.startedUid=null; sessionStorage.removeItem('wipUser'); sessionStorage.removeItem('ppDefaultPw'); S.user=null; if(Store.mode==='firebase') await Store.auth.signOut(); else showLogin(); };
   renderNav(); go(S.view);
+  if(S.user.role!=='Management') setTimeout(()=>needLib('xlsx').catch(()=>{}), 4000);   // ready before the first upload; nobody waits for it
   if(setupNotices().some(x=>x.level==='bad')) setTimeout(openNotices,400);
 }
 const DEPT_TABS=['overview','wip','plan','exec','ht','htdash','recipes','vendors','upload','booking'];
@@ -1037,7 +1071,10 @@ function go(v){
   if(Store.mode!=='local' && Date.now()-(S.loadedAt||0)>120000){ m.innerHTML='<div class="empty">Refreshing data…</div>'; loadAll().then(()=>go(v)).catch(e=>toast('Refresh failed: '+e.message,true)); return; }   // other users' entries
   if(v!=='dept') S.deptCtx=null;
   const fn={dashboard:vDashboard,wip:vWip,plan:vPlan,exec:vExec,ht:vHT,htdash:vHTDash,upload:m=>{ S.ui.upTab='wip'; return vUpload(m); },booking:m=>{ S.ui.upTab='book'; return vUpload(m); },masters:vMasters,history:vHistory,datacheck:vDataCheck,dept:vDept}[v];
-  Promise.resolve(fn(m)).catch(e=>{ console.error(e); m.innerHTML+=`<div class="banner bad">This screen hit an error: ${esc(e.message)}</div>`; });
+  const seq=S.navSeq=(S.navSeq||0)+1;
+  const run=()=>{ if(seq!==S.navSeq) return; Promise.resolve(fn(m)).catch(e=>{ console.error(e); m.innerHTML+=`<div class="banner bad">This screen hit an error: ${esc(e.message)}</div>`; }); };
+  if(typeof Chart==='undefined'){ m.innerHTML='<div class="empty">Opening…</div>'; needLib('chart').catch(()=>{}).then(()=>{ if(seq===S.navSeq){ m.innerHTML=''; run(); } }); }
+  else run();
   window.scrollTo(0,0);
 }
 function head(title, sub, right=''){ return `<div class="topline"><div><h1>${esc(title)}</h1>${sub?`<div class="sub">${sub}</div>`:''}</div><div class="row">${right}</div></div>`; }
@@ -1112,12 +1149,14 @@ function modal(title, body, actions){
   d.showModal(); return d;
 }
 function mkChart(el, cfg){ if(typeof Chart==='undefined'){ el.parentElement.innerHTML='<div class="empty">Charts need Chart.js (internet or lib folder).</div>'; return; } const c=new Chart(el,cfg); S.charts.push(c); return c; }
-if(typeof Chart!=='undefined'){ Chart.defaults.font.family='"IBM Plex Sans",system-ui,sans-serif'; Chart.defaults.color='#5A6977'; Chart.defaults.plugins.legend.labels.boxWidth=12; Chart.defaults.animation=false; }
+function chartDefaults(){ if(typeof Chart==='undefined') return; Chart.defaults.font.family='"IBM Plex Sans",system-ui,sans-serif'; Chart.defaults.color='#5A6977'; Chart.defaults.plugins.legend.labels.boxWidth=12; Chart.defaults.animation=false; }
+chartDefaults();
 
 /* one-time change: 1st Fettling and Finish Fettling are ONE planning process each.
    Synchro still reports 1095 / 1150 (castings at the subcontractor) – they are read as 1090 / 1145 and shown as "Subcontract". */
 async function migrateMerge(){
   await addPadCutting();
+  await autoMergeInspection();
   const c=S.cfg; if(c.mergeV>=1) return;
   const map=MERGE_MAP; const has=id=>c.processes.some(p=>p.id===id);
   await saveConfig(x=>{
@@ -1126,16 +1165,24 @@ async function migrateMerge(){
     x.areaMap=Object.assign({}, x.areaMap||{}, map);
     x.processes.forEach(p=>{ if(map[p.id]){ p.active=false; p.mergedInto=map[p.id]; }
       if(p.id==='1090'){ p.name='1st Fettling'; p.synchroName=''; } if(p.id==='1145'){ p.name='Finish Fettling'; p.synchroName=''; } });
-    (x.departments||[]).forEach(d=>{ d.processes=[...new Set(d.processes.map(id=>map[id]||id))]; });
-    (x.routes||[]).forEach(r=>{
-      if(r.ops&&r.ops.length){ r.ops.forEach(o=>{ if(map[o.pid]){ o.pid=map[o.pid]; } }); r.ops=r.ops.filter((o,i,a)=>!i||a[i-1].pid!==o.pid); }
-      if(r.steps) r.steps=String(r.steps).split(/[>,→\s]+/).filter(Boolean).map(id=>map[id]||id).filter((id,i,a)=>!i||a[i-1]!==id).join('>'); });
-    (x.leadTimes||[]).forEach(l=>{ if(!map[l.processId]) return; const to=map[l.processId];
-      const clash=x.leadTimes.some(k=>k!==l && k.processId===to && (k.metallurgy||'')===(l.metallurgy||'') && (k.part||'')===(l.part||''));
-      if(clash) l.status='Inactive'; else l.processId=to; });
-    (x.users||[]).forEach(u=>{ u.processes=[...new Set((u.processes||[]).map(id=>map[id]||id))]; });
+    remapCfg(x,map);
   }, 'In-house and Subcontract merged for planning: 1095 → 1090 (1st Fettling), 1150 → 1145 (Finish Fettling)');
   if(!S.cfg.areaMap) return;
+  await moveMergedData(map);
+}
+/* a merged stage: its config references (departments, routes, lead times, users) point to the stage it is counted in */
+function remapCfg(x,map){
+  (x.departments||[]).forEach(d=>{ d.processes=[...new Set(d.processes.map(id=>map[id]||id))]; });
+  (x.routes||[]).forEach(r=>{
+    if(r.ops&&r.ops.length){ r.ops.forEach(o=>{ if(map[o.pid]){ o.pid=map[o.pid]; } }); r.ops=r.ops.filter((o,i,a)=>!i||a[i-1].pid!==o.pid); }
+    if(r.steps) r.steps=String(r.steps).split(/[>,→\s]+/).filter(Boolean).map(id=>map[id]||id).filter((id,i,a)=>!i||a[i-1]!==id).join('>'); });
+  (x.leadTimes||[]).forEach(l=>{ if(!map[l.processId]) return; const to=map[l.processId];
+    const clash=x.leadTimes.some(k=>k!==l && k.processId===to && (k.metallurgy||'')===(l.metallurgy||'') && (k.part||'')===(l.part||''));
+    if(clash) l.status='Inactive'; else l.processId=to; });
+  (x.users||[]).forEach(u=>{ u.processes=[...new Set((u.processes||[]).map(id=>map[id]||id))]; });
+}
+/* WIP, carry-forward and not-yet-executed future plans of merged stages move to the stage they are counted in */
+async function moveMergedData(map){
   const today=E.todayISO();
   for(const [from,to] of Object.entries(map)){
     const old=await Store.get('wipp/'+from);
@@ -1149,8 +1196,33 @@ async function migrateMerge(){
   const idx=((await Store.get('planidx'))||{dates:{}}).dates; const drop=[];
   for(const [d,ps] of Object.entries(idx)){ if(d<today) continue; for(const pid of ps){ if(!map[pid]) continue; const x=await Store.get('exec/'+d+'/'+pid); if(!x){ await Store.del('plan/'+d+'/'+pid); drop.push([d,pid]); } } }
   if(drop.length) await Store.update('planidx', z=>{ z=z||{dates:{}}; drop.forEach(([d,pid])=>{ z.dates[d]=(z.dates[d]||[]).filter(x=>x!==pid); if(!z.dates[d].length) delete z.dates[d]; }); return z; });
-  await audit('Merge stages', 'WIP, carry-forward and future plans of 1095/1150 moved to 1090/1145'+(drop.length?'; '+drop.length+' future plan day(s) removed – publish again':''));
+  await audit('Merge stages', 'WIP, carry-forward and future plans of '+Object.entries(map).map(([f,t])=>f+' → '+t).join(', ')+' moved'+(drop.length?'; '+drop.length+' future plan day(s) removed – publish again':''));
   S.mergeNotice=true;
+}
+/* Masters › Departments › “WIP counts as”: a Synchro stage is read as another stage (e.g. 1120 Inspection after Rough M/cing → 1145 Finish Fettling) */
+async function mergeStages(map, why, extra){
+  await saveConfig(x=>{ x.areaMap=Object.assign({}, x.areaMap||{}, map);
+    x.processes.forEach(p=>{ if(map[p.id]){ p.active=false; p.mergedInto=map[p.id]; } });
+    remapCfg(x,map); if(extra) extra(x); }, why);
+  await moveMergedData(map);
+}
+async function unmergeStage(pid){
+  const to=(procById(pid)||{}).mergedInto; if(!to) return;
+  await saveConfig(x=>{ if(x.areaMap) delete x.areaMap[pid]; const p=x.processes.find(q=>q.id===pid); if(p){ delete p.mergedInto; p.active=true; }
+    const d=(x.departments||[]).find(d=>d.processes.includes(to)); if(d && !d.processes.includes(pid)) d.processes.push(pid);
+    (x.users||[]).forEach(u=>{ if((u.processes||[]).includes(to) && !u.processes.includes(pid)) u.processes.push(pid); }); },
+    pid+' planned as its own stage again (was counted in '+to+')');
+}
+/* Release 1.10: Synchro 1120 “Inspection after Rough M/cing” = rough machining done, waiting for finish fettling → Finish Fettling WIP (1145).
+   Done once; the administrator can change it in Masters › Departments › WIP counts as. */
+async function autoMergeInspection(){
+  const c=S.cfg; if(c.inspV>=1 || !c.processes.some(x=>x.id==='1145')) return;
+  const p=c.processes.find(x=>x.id==='1120');
+  if(p && p.mergedInto){ await saveConfig(x=>{ x.inspV=1; }); return; }
+  if(!p){ await saveConfig(x=>{ x.inspV=1; x.areaMap=Object.assign({}, x.areaMap||{}, {'1120':'1145'});
+      x.processes.push({id:'1120', name:'Inspection After Rough M/cing', synchroName:'1120-Inspection After Rough M/cing', type:'Normal', capacityMT:x.settings.defaultCapMT||5, workDays:[1,2,3,4,5,6], active:false, mergedInto:'1145', autoAdded:true, seq:6.5, partial:true}); },
+      '1120 Inspection after Rough M/cing will be read as 1145 Finish Fettling WIP'); return; }
+  await mergeStages({'1120':'1145'}, '1120 Inspection after Rough M/cing counted as 1145 Finish Fettling WIP (rough machining done)', x=>{ x.inspV=1; });
 }
 
 /* Pad Cutting (Synchro 1085) belongs to the Knock Out & RR Cutting owner; it is planned as its own process */
@@ -1330,7 +1402,7 @@ function vUpload(m){
   };
   $('#uf').onchange=async e=>{
     const f=e.target.files[0]; if(!f) return;
-    if(typeof XLSX==='undefined') return toast('The Excel reader did not load. Check the internet connection or the lib folder.',true);
+    try{ await needLib('xlsx'); }catch(e){ return toast(e.message,true); }
     try{
       const wb=XLSX.read(await f.arrayBuffer(),{type:'array'}); S.ui.upWb=wb; S.ui.upFile=f.name;
       // best sheet: Master WIP for admin/management, the department sheet for department users
@@ -1511,7 +1583,7 @@ async function commitUpload(p, snapDate, opt){
     const newAreas=Object.keys(p.areas).filter(a=>!S.cfg.processes.some(x=>x.id===E.areaCode(a)));
     await saveConfig(c=>{
       Object.keys(p.areas).forEach(a=>{ const id=E.areaCode(a); const ex=c.processes.find(x=>x.id===id);
-        if(ex){ ex.synchroName=a; } else c.processes.push({id, name:a.replace(/^\s*\d+\s*-\s*/,''), synchroName:a, type:'Normal', capacityMT:c.settings.defaultCapMT||5, workDays:[1,2,3,4,5,6], active:false, autoAdded:true, seq:90, partial:true}); });
+        if(ex){ if(E.rawAreaCode(a)===id) ex.synchroName=a; } else c.processes.push({id, name:a.replace(/^\s*\d+\s*-\s*/,''), synchroName:a, type:'Normal', capacityMT:c.settings.defaultCapMT||5, workDays:[1,2,3,4,5,6], active:false, autoAdded:true, seq:90, partial:true}); });
     }, newAreas.length?'New process areas from Synchro: '+newAreas.join(', '):null);
     const src=(r && !opt.initial)? opt.newRows : p.rows;
     const seen=await Store.update('seen', d=>{ d=d||{m:{}}; src.forEach(x=>{ const k=E.keyOf(E.areaCode(x.area),x.uid,x.occ); if(!d.m[k]) d.m[k]=snapDate; d.m['U:'+uidPart(k)]=snapDate; }); return d; });
@@ -1568,7 +1640,7 @@ function vBookUpload(m){
   bindUpTabs(m);
   uploadHistory($('#bhist'), u=>/booking/i.test(u.mode||''), mine, isRole('Admin','Management') && !S.deptCtx);
   $('#bf').onchange=async e=>{ const f=e.target.files[0]; if(!f) return;
-    try{ const wb=XLSX.read(await f.arrayBuffer(),{type:'array'}); S.ui.bkWb=wb; S.ui.bkFile=f.name;
+    try{ await needLib('xlsx'); const wb=XLSX.read(await f.arrayBuffer(),{type:'array'}); S.ui.bkWb=wb; S.ui.bkFile=f.name;
       $('#bsheet').innerHTML=`<label class="field">Sheet<select id="bsh">${wb.SheetNames.map(n=>`<option>${esc(n)}</option>`).join('')}</select></label>`;
       const run=()=>parseBooking(); $('#bsh').onchange=run; $('#bd').onchange=run; $('#bp').onchange=run; run();
     }catch(err){ $('#bprev').innerHTML=`<div class="banner bad">${esc(err.message)}</div>`; } };
@@ -2675,7 +2747,7 @@ function vHTRecipes(m){
   $('#rcdl').onclick=()=>{ const rows=[]; S.cfg.recipes.forEach(r=>String(r.metallurgies||'').split(',').map(x=>x.trim()).filter(Boolean).forEach(met=>rows.push([met, E.cycleHours(r), r.id, r.name, r.status, (r.stages||[]).map(s=>s.name+':'+s.hours).join('; '), r.maxBatchKg, (r.furnaces||[]).join(','), r.sequence||1])));
     xlsxDownload('HT recipes '+E.todayISO(), ['Metallurgy','Std Cycle Time (hr)','Recipe ID','Recipe name','Status','Stages','Max batch kg','Furnaces','Sequence'], rows); };
   $('#rcf').onchange=async e=>{ const f=e.target.files[0]; if(!f) return;
-    try{ const wb=XLSX.read(await f.arrayBuffer(),{type:'array'}); const aoa=XLSX.utils.sheet_to_json(wb.Sheets[wb.SheetNames[0]],{header:1,raw:true,defval:null});
+    try{ await needLib('xlsx'); const wb=XLSX.read(await f.arrayBuffer(),{type:'array'}); const aoa=XLSX.utils.sheet_to_json(wb.Sheets[wb.SheetNames[0]],{header:1,raw:true,defval:null});
       const hr=aoa.findIndex((r,i)=>i<20 && r && r.some(c=>/metall/i.test(String(c||''))));
       if(hr<0) return $('#rcprev').innerHTML='<div class="banner bad">No column “Metallurgy” found in the first sheet.</div>';
       const H=aoa[hr].map(h=>String(h||'').toLowerCase());
@@ -3002,7 +3074,7 @@ function masterTable(mb, tab){
   const M=MASTERS[tab]; let rows=JSON.parse(JSON.stringify(S.cfg[M.key]||[]));
   const hidden=tab==='Processes'? rows.filter(r=>r.mergedInto) : []; if(hidden.length) rows=rows.filter(r=>!r.mergedInto);
   const cols=M.cols.map(c=>c.o && typeof c.o==='function'?{...c,o:c.o()}:c);
-  const render=(data)=>{ mb.innerHTML=(M.pre?M.pre():'')+`<p class="small muted">${esc(M.help)}</p>${hidden.length?`<div class="banner info">Synchro stage codes ${hidden.map(h=>esc(h.id)).join(', ')} (Subcontract) are read as ${[...new Set(hidden.map(h=>h.mergedInto))].map(esc).join(', ')} – one planning process; the castings carry a “Subcon” location tag.</div>`:''}${editorTable('mt',cols,data)}<div class="row" style="margin-top:10px"><button class="btn ghost" id="madd">Add row</button><button class="btn" id="msave">Save ${esc(tab.toLowerCase())}</button></div>`;
+  const render=(data)=>{ mb.innerHTML=(M.pre?M.pre():'')+`<p class="small muted">${esc(M.help)}</p>${hidden.length?`<div class="banner info">Synchro stage codes read as another stage: ${hidden.map(h=>esc(h.id+' '+h.name+' → '+h.mergedInto)).join(', ')} – one planning process (subcontract castings carry a “Subcon” location tag). Change it in Masters › Departments › WIP counts as.</div>`:''}${editorTable('mt',cols,data)}<div class="row" style="margin-top:10px"><button class="btn ghost" id="madd">Add row</button><button class="btn" id="msave">Save ${esc(tab.toLowerCase())}</button></div>`;
     mb.querySelectorAll('[data-del]').forEach(b=>b.onclick=()=>{ const cur=readEditor('mt',cols,data); cur.splice(+b.dataset.del,1); render(cur); });
     $('#madd').onclick=()=>{ const cur=readEditor('mt',cols,data); cur.push(M.blank()); render(cur); };
     if(M.bind) M.bind();
@@ -3306,21 +3378,41 @@ function setUserPin(idx){
 
 /* ===================== DEPARTMENTS master ===================== */
 function vDepts(mb){
-  const ds=JSON.parse(JSON.stringify(deptList())); const procs=sortedProcs().filter(p=>!p.mergedInto);
+  const ds=JSON.parse(JSON.stringify(deptList())); const procs=sortedProcs();
+  const cur={}; procs.forEach(p=>{ if(p.mergedInto) cur[p.id]=p.mergedInto; }); const asOf={...cur};   // stage -> stage its WIP counts as
+  const inDept=(d,p)=>d.processes.includes(p.id) || (asOf[p.id] && d.processes.includes(asOf[p.id]));
   const draw=()=>{
-    const used={}; ds.forEach(d=>d.processes.forEach(p=>used[p]=(used[p]||0)+1));
-    mb.innerHTML=`<p class="small muted">A department is a module of the app: its users see only its processes, and upload WIP / booking, plan and enter actuals for those processes. A process should belong to one department.</p>
+    const used={}; ds.forEach(d=>procs.forEach(p=>{ if(inDept(d,p)) used[p.id]=(used[p.id]||0)+1; }));
+    const asSel=(d,p)=>{ if(p.type==='HT' || !inDept(d,p) || !(asOf[p.id] || cur[p.id] || p.autoAdded)) return '';   // only stages that came later from Synchro, or already counted in another
+      const tg=procs.filter(q=>q.id!==p.id && !asOf[q.id] && q.type!=='HT' && d.processes.includes(q.id));
+      if(!tg.length && !asOf[p.id]) return '';
+      return `<select data-as="${p.id}" style="margin:2px 0 4px 22px;max-width:300px;font-size:12px;padding:3px 6px" title="WIP of this Synchro stage is planned as">
+        <option value="">WIP: own stage</option>${tg.map(q=>`<option value="${q.id}" ${asOf[p.id]===q.id?'selected':''}>WIP counts as ${esc(q.id+' '+q.name)}</option>`).join('')}</select>`; };
+    mb.innerHTML=`<p class="small muted">A department is a module of the app: its users see only its processes, and upload WIP / booking, plan and enter actuals for those processes. A process should belong to one department.
+      <b>WIP counts as</b>: a Synchro stage whose castings are planned in another stage of the same department (e.g. 1120 Inspection after Rough M/cing → 1145 Finish Fettling). Its WIP is added to that stage at every upload; it is not planned on its own.</p>
       ${ds.map((d,i)=>`<div class="panel" style="margin-bottom:10px"><div class="row" style="justify-content:space-between"><label class="field">Department name<input data-dn="${i}" value="${esc(d.name)}" style="width:280px"></label><button class="btn danger sm" data-dx="${i}">Remove</button></div>
-        <div class="grid g3" style="gap:4px;margin-top:8px">${procs.map(p=>`<label class="small" style="display:flex;gap:6px;align-items:center"><input type="checkbox" data-dp="${i}|${p.id}" ${d.processes.includes(p.id)?'checked':''}> <b>${esc(p.id)}</b> ${esc(p.name)}${!p.active?' <span class="chip mute">inactive</span>':''}${used[p.id]>1&&d.processes.includes(p.id)?' <span class="chip warn">also in another dept.</span>':''}</label>`).join('')}</div></div>`).join('')}
-      ${procs.filter(p=>p.active && !used[p.id]).length?`<div class="banner warn">Not in any department: ${procs.filter(p=>p.active && !used[p.id]).map(p=>esc(p.id+' '+p.name)).join(', ')}</div>`:''}
+        <div class="grid g3" style="gap:4px;margin-top:8px">${procs.map(p=>`<div><label class="small" style="display:flex;gap:6px;align-items:center"><input type="checkbox" data-dp="${i}|${p.id}" ${inDept(d,p)?'checked':''} ${asOf[p.id]?'disabled title="Counted in another stage – set WIP to own stage first"':''}> <b>${esc(p.id)}</b> ${esc(p.name)}${!p.active&&!asOf[p.id]?' <span class="chip mute">inactive</span>':''}${used[p.id]>1?' <span class="chip warn">in '+used[p.id]+' departments</span>':''}</label>${asSel(d,p)}</div>`).join('')}</div></div>`).join('')}
+      ${procs.filter(p=>p.active && !asOf[p.id] && !used[p.id]).length?`<div class="banner warn">Not in any department: ${procs.filter(p=>p.active && !asOf[p.id] && !used[p.id]).map(p=>esc(p.id+' '+p.name)).join(', ')}</div>`:''}
       <div class="row"><button class="btn ghost" id="dadd">+ Add department</button><button class="btn heat" id="dsave">Save departments</button></div>`;
     mb.querySelectorAll('[data-dn]').forEach(x=>x.oninput=()=>{ ds[+x.dataset.dn].name=x.value; });
     mb.querySelectorAll('[data-dp]').forEach(x=>x.onchange=()=>{ const [i,pid]=x.dataset.dp.split('|'); const d=ds[+i]; d.processes=x.checked?[...new Set([...d.processes,pid])]:d.processes.filter(p=>p!==pid); draw(); });
+    mb.querySelectorAll('[data-as]').forEach(x=>x.onchange=()=>{ const pid=x.dataset.as; if(x.value){ asOf[pid]=x.value; ds.forEach(d=>{ d.processes=d.processes.filter(p=>p!==pid); }); }
+      else { const to=asOf[pid]; delete asOf[pid]; const d=ds.find(d=>d.processes.includes(to)); if(d && !d.processes.includes(pid)) d.processes.push(pid); } draw(); });
     mb.querySelectorAll('[data-dx]').forEach(x=>x.onclick=()=>{ ds.splice(+x.dataset.dx,1); draw(); });
     $('#dadd').onclick=()=>{ ds.push({id:uidGen('D'), name:'New department', processes:[]}); draw(); };
     $('#dsave').onclick=async()=>{ if(ds.some(d=>!d.name.trim())) return toast('Every department needs a name.',true);
-      await saveConfig(c=>{ c.departments=ds.map(d=>({...d, name:d.name.trim()})); }, 'Departments: '+ds.map(d=>d.name+' ('+d.processes.join(',')+')').join('; '));
-      toast('Departments saved.'); go('masters'); };
+      const add={}; Object.entries(asOf).forEach(([k,v])=>{ if(cur[k]!==v) add[k]=v; }); const back=Object.keys(cur).filter(k=>!asOf[k]);
+      const doSave=async()=>{
+        await saveConfig(c=>{ c.departments=ds.map(d=>({...d, name:d.name.trim(), processes:d.processes.filter(p=>!asOf[p])})); }, 'Departments: '+ds.map(d=>d.name+' ('+d.processes.join(',')+')').join('; '));
+        if(Object.keys(add).length) await mergeStages(add, 'WIP counts as: '+Object.entries(add).map(([f,t])=>f+' → '+t).join(', '));
+        for(const k of back) await unmergeStage(k);
+        if(Object.keys(add).length || back.length) await loadAll();
+        toast('Departments saved.'+(Object.keys(add).length?' WIP of '+Object.keys(add).join(', ')+' now counts in '+[...new Set(Object.values(add))].join(', ')+' – publish that plan again (Add to the existing plan).':'')+(back.length?' '+back.join(', ')+' is its own stage again – upload its WIP again.':''));
+        renderNav(); go('masters'); };
+      if(!Object.keys(add).length && !back.length) return doSave();
+      modal('Change how WIP is counted?', `<p>${Object.entries(add).map(([f,t])=>`<b>${esc(f+' '+procName(f))}</b> → counted as <b>${esc(t+' '+procName(t))}</b>: its WIP and open carry-forward move there now, and its future plan days without actuals are removed.`).join('<br>')}
+        ${back.map(k=>`<b>${esc(k+' '+procName(k))}</b> → planned as its own stage again. Castings already moved stay in ${esc(cur[k])} until the next WIP upload.`).join('<br>')}</p>`,
+        [{label:'Save and apply', cls:'heat', fn:async()=>{ await doSave(); }}]); };
   };
   draw();
 }
@@ -3556,8 +3648,8 @@ async function dataSources(from,to,pids){
 }
 
 /* ===================== DRILL-DOWN REPORTS ===================== */
-function xlsxDownload(name, head, rows){
-  if(typeof XLSX==='undefined') return toast('Excel export needs the SheetJS library.',true);
+async function xlsxDownload(name, head, rows){
+  try{ await needLib('xlsx'); }catch(e){ return toast(e.message,true); }
   const ws=XLSX.utils.aoa_to_sheet([head,...rows]); ws['!cols']=head.map(h=>({wch:Math.max(10,String(h).length+2)}));
   const wb=XLSX.utils.book_new(); XLSX.utils.book_append_sheet(wb, ws, 'Report'); XLSX.writeFile(wb, name.replace(/[\\/:*?"<>|]/g,'-')+'.xlsx');
 }
@@ -3826,7 +3918,7 @@ function vVendors(mb){
       const seen={}; for(const v of clean){ const k=vKey(v.name); if(seen[k]) return toast('Vendor “'+v.name+'” is listed twice.',true); seen[k]=1; v.name=v.name.trim(); }
       await saveConfig(c=>{ c.vendors=clean; }, 'Vendors ('+clean.length+')'); toast('Vendors saved.'); vVendors(mb); };
     $('#vdf').onchange=async e=>{ const f=e.target.files[0]; if(!f) return;
-      try{ const wb=XLSX.read(await f.arrayBuffer(),{type:'array'}); const aoa=XLSX.utils.sheet_to_json(wb.Sheets[wb.SheetNames[0]],{header:1,raw:true,defval:null});
+      try{ await needLib('xlsx'); const wb=XLSX.read(await f.arrayBuffer(),{type:'array'}); const aoa=XLSX.utils.sheet_to_json(wb.Sheets[wb.SheetNames[0]],{header:1,raw:true,defval:null});
         const hr=aoa.findIndex((r,i)=>i<30 && r && r.some(c=>/vendor|sub ?-?contractor|party|supplier|^name$/i.test(String(c||'').trim())));
         if(hr<0) return $('#vdprev').innerHTML='<div class="banner bad">No vendor / sub-contractor / party name column found in the first sheet.</div>';
         const H=aoa[hr].map(h=>String(h||'').trim().toLowerCase()); const fi=(...r)=>{ for(const re of r){ const i=H.findIndex(h=>re.test(h)); if(i>=0) return i; } return -1; };
